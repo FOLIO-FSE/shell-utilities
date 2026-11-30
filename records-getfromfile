@@ -37,6 +37,7 @@ rec_type=$1
 infile="uuids"
 batchsize=50
 recsperconn=10
+postmode=0
 accept="application/json"
 sed -i 's/[^a-f0-9\-]//g' ${infile}
 
@@ -73,6 +74,23 @@ getbatch() {
 	for querystring in "$@";do
 		if [[ ${#args[@]} -gt 0 ]];then args+=(--next);fi
 		args+=(-s -w '\n' -X GET -H "Accept: ${accept}" -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" "${okapi_url}/${endpoint}?${querystring}&limit=${batchsize}")
+	done
+
+	curl "${args[@]}" > tmp_records.${rec_type}.${seq}
+}
+
+# POST variant: each argument is a CQL query; sent as a JSON body to the /retrieve endpoint
+getbatchpost() {
+	local seq=${1}
+	shift
+	local cql
+	local body
+	local args=()
+
+	for cql in "$@";do
+		body=$(jq -nc --arg q "${cql}" --argjson l "${batchsize}" '{query: $q, limit: $l}')
+		if [[ ${#args[@]} -gt 0 ]];then args+=(--next);fi
+		args+=(-s -w '\n' -X POST -H "Accept: ${accept}" -H "Content-Type: application/json" -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" -d "${body}" "${okapi_url}/${endpoint}")
 	done
 
 	curl "${args[@]}" > tmp_records.${rec_type}.${seq}
@@ -151,7 +169,10 @@ case $rec_type in
 	endpoint="finance/funds";;
 "holdings")
 	jq_replace=".holdingsRecords[]"
-	endpoint="holdings-storage/holdings";;
+	postmode=1
+	batchsize=1000
+	recsperconn=5
+	endpoint="holdings-storage/holdings/retrieve";;
 "holdings-srs")
 	endpoint="source-storage/records";;
 "inhouse") 
@@ -163,16 +184,25 @@ case $rec_type in
 	jq_replace=".instanceRelationships[]"
 	endpoint="instance-storage/instance-relationships";;
 "instances")
-	endpoint="instance-storage/instances";;
+	postmode=1
+	batchsize=1000
+	recsperconn=5
+	endpoint="instance-storage/instances/retrieve";;
 "inventory")
 	endpoint="inventory-view/instances"
 	jq_replace=".instances[]"
 	accept="text/plain";;
 "inventory-items")
 	jq_replace=".items[]"
-  endpoint="inventory/items";;
+	postmode=1
+	batchsize=100
+	recsperconn=5
+	endpoint="inventory/items/retrieve";;
 "items")
-	endpoint="item-storage/items";;
+	postmode=1
+	batchsize=1000
+	recsperconn=5
+	endpoint="item-storage/items/retrieve";;
 "licenses")
 	endpoint="licenses/licenses";;
 "locations")
@@ -265,11 +295,20 @@ while mapfile -t -n $((${batchsize} * ${recsperconn})) ids && ((${#ids[@]})); do
 	
 	if [[ $indivrecord -ne 1 ]];then
 		querystrings=()
-		for ((start=0; start<${#ids[@]}; start+=batchsize));do
-			idstring="${ids[@]:start:batchsize}"
-			querystrings+=("query=id=${idstring// /${querydelim}}")
-		done
-		getbatch ${t} "${querystrings[@]}" &
+		if [[ $postmode -eq 1 ]];then
+			# CQL for the POST body: id==(a or b or c)
+			for ((start=0; start<${#ids[@]}; start+=batchsize));do
+				idstring="${ids[@]:start:batchsize}"
+				querystrings+=("id==(${idstring// / or })")
+			done
+			getbatchpost ${t} "${querystrings[@]}" &
+		else
+			for ((start=0; start<${#ids[@]}; start+=batchsize));do
+				idstring="${ids[@]:start:batchsize}"
+				querystrings+=("query=id=${idstring// /${querydelim}}")
+			done
+			getbatch ${t} "${querystrings[@]}" &
+		fi
 		t=$(($t + 1))
 
 		if [[ $t -eq 4 || $lastset -eq 1 ]];then
@@ -309,5 +348,3 @@ wait
 printrecords
 
 echo "$numrecs records have been exported to \"${rec_type}.json\"                      "
-
-

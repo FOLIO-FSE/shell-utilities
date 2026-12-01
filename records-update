@@ -15,7 +15,9 @@ recsperconn=10
 # instances, holdings and items are sent to the batch-sync endpoints in batches of syncbatchsize
 # set usesync to "no" to update them one record at a time like other record types
 usesync="yes"
-syncbatchsize=100
+syncbatchsize=250
+# number of ids per POST /retrieve request when fetching records for the batch-sync updates
+fetchsize=1000
 
 copyvalue="no" # set to yes only when copying where target uuid is field1 and source uuid is field2 (to/from)
 
@@ -153,7 +155,8 @@ fixrecord() {
 	rm -f tmp_get.${baserecordtype}.${seq}.* tmp_src.${baserecordtype}.${seq}.* tmp_put.${baserecordtype}.${seq}.*
 }
 
-# retrieves records by id in chunks of 50 over one connection
+# retrieves records by id in chunks of fetchsize over one connection, using the POST /retrieve endpoint
+# (the query goes in a JSON body, so the URL length no longer limits the chunk size)
 # each response is saved to ${prefix}.<n>; returns failure if any request did not return 200
 syncfetch() {
 	local prefix=${1}
@@ -161,16 +164,18 @@ syncfetch() {
 	local ids=("$@")
 	local getargs=()
 	local idstring
+	local body
 	local codes
 	local start
 	local n=0
 
 	if [[ ${#ids[@]} -eq 0 ]];then return 0;fi
 
-	for ((start=0; start<${#ids[@]}; start+=50));do
-		idstring="${ids[@]:start:50}"
+	for ((start=0; start<${#ids[@]}; start+=fetchsize));do
+		idstring="${ids[@]:start:fetchsize}"
+		body=$(jq -nc --arg q "id==(${idstring// / or })" --argjson l "${fetchsize}" '{query: $q, limit: $l}')
 		if [[ ${#getargs[@]} -gt 0 ]];then getargs+=(--next);fi
-		getargs+=(-s -w '%{http_code}\n' -X GET -H "Accept: application/json" -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" -o "${prefix}.${n}" "${okapi_url}/${recordtype}?limit=50&query=id==(${idstring// /%20or%20})")
+		getargs+=(-s -w '%{http_code}\n' -X POST -H "Accept: application/json" -H "Content-Type: application/json" -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" -d "${body}" -o "${prefix}.${n}" "${okapi_url}/${recordtype}/retrieve")
 		n=$(($n + 1))
 	done
 
@@ -346,12 +351,12 @@ SECONDS=1
 
 while mapfile -t -n ${readsize} lines && ((${#lines[@]})); do
 
-        if [[ $SECONDS -gt 500 ]]; then
-                auth 2>/dev/null || authn 2>/dev/null
-		okapi_token=$(cat okapi.token)
-                SECONDS=1
-		OFFSET=$(($OFFSET + 1))
-        fi
+    if [[ $SECONDS -gt 500 ]]; then
+    	auth 2>/dev/null || authn 2>/dev/null
+			okapi_token=$(cat okapi.token)
+      SECONDS=1
+			OFFSET=$(($OFFSET + 1))
+    fi
 
 	TIMER=$(($OFFSET * 500 + $SECONDS))
 

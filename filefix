@@ -4,10 +4,10 @@ nomsg="no"
 reader="pv"
 logpath="./"
 
-while getopts "h:np:" opt; do
+while getopts "h:no:p:" opt; do
   case $opt in
     h)
-      filecontent="$OPTARG"
+			filecontent="$OPTARG"
 			if [[ $filecontent == !(loan|item|user) ]];then
 				echo "Only loan, item, and user header normalization is supported"
 				exit
@@ -16,6 +16,9 @@ while getopts "h:np:" opt; do
     n)
       nomsg="yes"
 			reader="cat"
+      ;;
+    o)
+      specified_outfile="$OPTARG"
       ;;
     p)
       logpath="$OPTARG"
@@ -642,9 +645,15 @@ for file in "${filelist[@]}";do
 		finalfile="${file}_fixed.tsv"
 		logfile="${file}.log"
 	fi
-	logfile="${logpath}/filefix_${logfile}"
 
+	logfile="${logpath}/filefix_${logfile}"
 	errorfile="${file}_error"
+
+	if [[ -n ${specified_outfile} ]];then
+		finalfile=${specified_outfile}
+		logmsg="Output file for ${file} will be named ${finalfile}" && log_msg
+	fi
+
 	rm -f "${finalfile}" "${logfile}"
 
 	fix_file "${file}" "${finalfile}"

@@ -1,77 +1,83 @@
 #!/usr/bin/awk -f
+# Prepares a tab-delimited loans file for migration into FOLIO.
 #
-
-# Be sure to add a line for each date to be fixed and tweak to match format
+# Only these headers are retained (output order is fixed, as listed):
+#   item_barcode, patron_barcode, out_date, due_date, renewal_count,
+#   service_point_id, next_item_status
+# - Any other columns in the source file are dropped.
+# - If a retained column (other than next_item_status) is missing from the
+#   source file, it is simply omitted from the output.
+# - next_item_status is always written, and is always "Checked out" on
+#   non-header lines, regardless of what the source file contains.
+# - Dates have "/" converted to "-" (tweak the date handling below if your
+#   source uses a different format).
 #
-# expected headers are item_barcode, out_date, due_date, renewal_count, patron_barcode, next_item_status
+# Output: open_loans.tsv
 
+BEGIN {
+	FS = OFS = "\t"
+	counter = 0
+	outfile = "open_loans.tsv"
 
-# Be sure to change separator for date (usually dash or slash) 
-
-
-BEGIN{FS=OFS="\t";counter = 0;badrecs = 0;datesep = "-" }
+	nwanted = split("item_barcode patron_barcode out_date due_date renewal_count service_point_id", wanted, " ")
+}
 
 {
+	# Remove Windows line endings and stray quotes from the whole line
+	gsub(/\r$/, "")
+	gsub(/"/, "")
+}
 
-	if (NR == 1) {
-		numfields = NF
+NR == 1 {
+	# Map each source header name to its column position
+	delete pos
+	for (i = 1; i <= NF; i++) {
+		pos[$i] = i
+	}
 
-		for (i=1;i<=NF;i++) {
-			switch($i) {
-				case "item_barcode":
-					item_barcode=i
-					$i = "item_barcode"
-					break
-				case "patron_barcode":
-					patron_barcode=i
-					$i = "patron_barcode"
-					break
-				case "out_date":
-					out_date=i
-					$i = "out_date"
-					break
-				case "due_date":
-					due_date=i
-					$i = "due_date"
-					break
-				case "renewal_count":
-					renewal_count=i
-					$i = "renewal_count"
-					break
-				case "next_item_status":
-					next_item_status=i
-					$i = "next_item_status"
-					break
-				}
-		} 
-
-		print "item_barcode\tpatron_barcode\tout_date\tdue_date\trenewal_count\tnext_item_status" > "open_loans.tsv"
-
-	} else {
-		gsub("\"", "", $item_barcode)
-		gsub("\"", "", $patron_barcode)
-		gsub("\"", "", $out_date)
-		gsub("/", "-", $out_date)
-		gsub("\"", "", $due_date)
-		gsub("/", "-", $due_date)
-
-		if (renewal_count > 0) {
-			gsub("[^0-9]", "", $renewal_count)
-			renewal_value = $renewal_count
-		} else {
-			renewal_value = 0
-		}
-	
-		gsub(/"/, "", $0)
-	
-		counter++
-
-		print $item_barcode, $patron_barcode, $out_date, $due_date, renewal_value, "Checked out" >> "open_loans.tsv" 
-	
-		if (counter % 100 == 0) {
-			printf "%s records\r", counter
+	# Build the ordered list of columns to keep (skipping any that are missing)
+	outn = 0
+	header = ""
+	for (j = 1; j <= nwanted; j++) {
+		if (wanted[j] in pos) {
+			outn++
+			col[outn] = pos[wanted[j]]
+			name[outn] = wanted[j]
+			header = header (outn > 1 ? OFS : "") wanted[j]
 		}
 	}
 
+	# next_item_status is always included
+	header = header (outn > 0 ? OFS : "") "next_item_status"
+	print header > outfile
+	next
 }
-END{ print counter" records were processed" }
+
+NF == 0 { next }   # skip blank lines
+
+{
+	line = ""
+	for (k = 1; k <= outn; k++) {
+		v = $(col[k])
+
+		if (name[k] == "out_date" || name[k] == "due_date") {
+			gsub("/", "-", v)
+		} else if (name[k] == "renewal_count") {
+			gsub(/[^0-9]/, "", v)
+			if (v == "") v = 0
+		}
+
+		line = line v OFS
+	}
+
+	counter++
+	print line "Checked out" >> outfile
+
+	if (counter % 100 == 0) {
+		printf "%s records\r", counter
+	}
+}
+
+END {
+	print counter " records were processed"
+}

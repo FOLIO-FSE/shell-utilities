@@ -10,6 +10,9 @@ logfile="feefine.log"
 num_retrieved=1000
 SECONDS=1
 
+# Number of records (account + feefineaction pairs) sent per curl invocation / connection
+batch_size=100
+
 rm -f ${logfile}
 
 uuids_in_source="no"
@@ -18,11 +21,11 @@ generate_uuids="no"
 sed -i 's/"//g' "${fines_file}"
 
 # FeeFine owner must be defined in /settings/users/owners
-default_fine_owner="19755629-7c62-430d-98ad-47b4d64450f9"
+default_fine_owner="abc00000-e075-4000-8000-000000000001"
 
 declare -a owner_arr
 
-owner_arr["Circulation"]="19755629-7c62-430d-98ad-47b4d64450f9"
+owner_arr["Circulation"]="abc00000-e075-4000-8000-000000000001"
 
 id=$(curl -s -w '\n' -X GET -H "Accept: application/json" -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" "${okapi_url}/owners/${default_fine_owner}" |jq -r .id)
 if [[ $id != "${default_fine_owner}" ]];then echo "Default fine owner not located. Exiting program";exit;fi
@@ -84,6 +87,57 @@ IFS='' read -r -d '' action << EndOfJSON
 EndOfJSON
 }
 
+# ---------------------------------------------------------------------------
+# Batching: queue requests in an array, then send them all with ONE curl
+# invocation. curl reuses the same connection for every transfer separated
+# by --next within a single invocation (keep-alive).
+# ---------------------------------------------------------------------------
+tmpdir=$(mktemp -d)
+trap 'rm -rf "${tmpdir}"' EXIT
+
+declare -a curl_args=()
+declare -a resp_files=()
+queued=0
+req_seq=0
+
+# queue_post <endpoint> <json>
+queue_post() {
+	local endpoint="$1" json="$2"
+	local outfile="${tmpdir}/resp.${req_seq}"
+	req_seq=$((req_seq + 1))
+
+	# --next resets per-request options, so every request repeats them
+	if [[ ${#curl_args[@]} -gt 0 ]]; then curl_args+=(--next); fi
+	curl_args+=(
+		--http1.1 -s -X POST
+		-H "Content-type: application/json"
+		-H "X-Okapi-Tenant: ${tenant}"
+		-H "x-okapi-token: ${okapi_token}"
+		-d "${json}"
+		-o "${outfile}"
+		"${okapi_url}/${endpoint}"
+	)
+	resp_files+=("${outfile}")
+}
+
+# send everything queued over a single connection and log the responses in order
+flush_batch() {
+	[[ ${#curl_args[@]} -eq 0 ]] && return
+	curl "${curl_args[@]}"
+	local f
+	for f in "${resp_files[@]}"; do
+		if [[ -f ${f} ]]; then
+			printf '%s\n' "$(tr '\n' ' ' < "${f}")" >> ${logfile}
+			rm -f "${f}"
+		else
+			printf 'No response received\n' >> ${logfile}
+		fi
+	done
+	curl_args=()
+	resp_files=()
+	queued=0
+}
+
 counter=1
 badbarcodes=0
 
@@ -94,6 +148,8 @@ while IFS=$'\n' read -r line; do
 	line=$(tr "\t" "^" <<< "${line}")
 
 	if [[ $SECONDS -gt 500 ]]; then
+		# send anything queued with the current token before refreshing it
+		flush_batch
 		auth 2>/dev/null || authn 2>/dev/null
 		okapi_token=$(cat okapi.token)
 		SECONDS=1
@@ -104,7 +160,7 @@ while IFS=$'\n' read -r line; do
 	#IFS=$'^' read -r patron_barcode item_charge item_barcode fee_assess_date fineamount <<< "${line}"
 	#
 	#IFS=$'^' read -r patron_identifier fineamount fine_owner patron_barcode item_identifier item_barcode out_date due_date description notes  <<< "${line}"
-	IFS=$'^' read -r patron_barcode description fineamount fee_assess_date  <<< "${line}"
+	IFS=$'^' read -r patron_barcode item_barcode description fee_assess_date fineamount <<< "${line}"
 
 	notes="Migrated fine"
 
@@ -131,12 +187,13 @@ while IFS=$'\n' read -r line; do
 if [[ ${user_dict[${patron_barcode}]} =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]];then
 	userid=${user_dict[${patron_barcode}]}
 	create_fine
-	account_data=$(curl --http1.1 -s -w '\n' -X POST -H "Content-type: application/json" -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" -d "${fine}" "${okapi_url}/accounts")
-	echo -e "${account_data//$'\n'/ }" >> ${logfile}
 
-	feefine_data=$(curl --http1.1 -s -w '\n' -X POST -H "Content-type: application/json" -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" -d "${action}" "${okapi_url}/feefineactions")
-	
-	echo -e "${feefine_data//$'\n'/ }" >> ${logfile}
+	# queue the account and its feefineaction (in that order)
+	queue_post "accounts" "${fine}"
+	queue_post "feefineactions" "${action}"
+	queued=$((queued + 1))
+
+	if [[ ${queued} -ge ${batch_size} ]]; then flush_batch; fi
 else
 	badbarcodes=$(($badbarcodes + 1))
 	echo -e "Barcode not found\t${patron_barcode}" >> ${logfile}
@@ -147,6 +204,10 @@ fi
 counter=$(($counter + 1))
 
 done < ${fines_file}
+
+# send any remaining records (fewer than batch_size)
+flush_batch
+
 echo 
 echo "Processing completed"
 

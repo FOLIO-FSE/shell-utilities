@@ -482,14 +482,13 @@ build_feefine_map() {
 		case ${comp_field} in 
 			pbarcode | patronbarcode | card | cardnumber | borrowerid )
 				addregexrules account.userId semicolon_delimited
-				addfield account.userId currency 
 
 				addvalue account.feeFineType "Migrated fine"
 				addvalue account.ownerId 00000000-0000-0000-0000-000000000000
 				addvalue account.createdAt 00000000-0000-0000-0000-000000000000
 			;;
 			amount | fiscaltransactionoutstandingamount )
-				addfield account.userId currency 
+				addfield account.amount currency 
 			;;
 			fiscaltransactiondatetime | transactiondate )
 				addfield feefineaction.dateAction

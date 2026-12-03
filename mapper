@@ -488,7 +488,7 @@ build_feefine_map() {
 				addvalue account.createdAt 00000000-0000-0000-0000-000000000000
 			;;
 			amount | fiscaltransactionoutstandingamount )
-				addfield account.amount currency 
+				addregexrules account.amount currency 
 			;;
 			fiscaltransactiondatetime | transactiondate )
 				addfield feefineaction.dateAction

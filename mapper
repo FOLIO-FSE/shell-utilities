@@ -501,6 +501,10 @@ build_feefine_map() {
 			billreason | fiscalbillreason )
 				addfield feefineaction.comments
 			;;
+			itembarcode )
+				addfield feefineaction.comments
+				addvalue feefineaction.comments "(${field})"
+			;;
 		esac
 	done
 

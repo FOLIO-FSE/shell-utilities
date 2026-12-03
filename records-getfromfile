@@ -8,24 +8,30 @@ okapi_url=$(cat okapi.url)
 okapi_token=$(cat okapi.token)
 
 delete_metadata="yes"
+use_barcodes="no"
 
 if [[ -z ${1} ]];then
-	echo "Usage: records-getfromfile [record_type] "
+	echo "Usage: records-getfromfile [-m] [-b] [record_type] "
 	echo
 	echo "Options:"
 	echo "-m Retrieve metadata (removed by default)"
+	echo "-b Input file contains barcodes rather than UUIDs (default input file: barcodes)"
+	echo "   Supported for record types: items, inventory-items, users"
 	echo
 	exit
 fi
 
-while getopts "m" opt; do
+while getopts "mb" opt; do
 	case $opt in
 		m)
 			delete_metadata="no"
 			;;
+		b)
+			use_barcodes="yes"
+			;;
 		\?)
 			echo "Error: Invalid option -$OPTARG" >&2
-			echo "Usage: $0 [-m]" >&2
+			echo "Usage: $0 [-m] [-b] [record_type]" >&2
 			exit 1
 			;;
 	esac
@@ -34,22 +40,38 @@ done
 shift $((OPTIND - 1))
 
 rec_type=$1
-infile="uuids"
 batchsize=50
 recsperconn=10
 postmode=0
 accept="application/json"
-sed -i 's/[^a-f0-9\-]//g' ${infile}
+
+# Identifier file, search field and delimiter depend on whether we are using UUIDs or barcodes
+if [[ ${use_barcodes} == "yes" ]];then
+	infile="barcodes"
+	idfield="barcode"
+else
+	infile="uuids"
+	idfield="id"
+fi
+
+if [[ ! -f ${infile} ]]; then echo "This script cannot find input file ${infile}";exit;fi
+
+if [[ ${use_barcodes} == "yes" ]];then
+	# Keep barcodes intact, but remove carriage returns, quote/backslash characters
+	# (they would break the CQL) and blank lines
+	sed -i 's/\r//g; s/["\\]//g; /^[[:space:]]*$/d' ${infile}
+else
+	sed -i 's/[^a-f0-9\-]//g' ${infile}
+fi
 
 jq_replace=".${rec_type}[]"
 queryseparator="?"
 
-querydelim="%20or%20id=="
+querydelim="%20or%20${idfield}=="
 
 SECONDS=1
 TIMER=1
 
-if [[ ! -f ${infile} ]]; then echo "This script cannot find input file ${infile}";exit;fi
 if [[ $# -eq 0 ]]; then echo "You must enter a record type";exit;fi
 
 numrecs=$(wc -l ${infile} |cut -d " " -f1)
@@ -108,6 +130,19 @@ getrecord() {
 	done
 
 	curl "${args[@]}" > tmp_records.${rec_type}.${seq}
+}
+
+# Build the CQL id list for a POST body: a or b or c
+# UUIDs are joined as-is; barcodes are double-quoted so spaces/special characters are safe
+joinids() {
+	local out=""
+	local x
+	for x in "$@";do
+		if [[ ${use_barcodes} == "yes" ]];then x="\"${x}\"";fi
+		if [[ -n ${out} ]];then out+=" or ";fi
+		out+="${x}"
+	done
+	printf '%s' "${out}"
 }
 
 case $rec_type in
@@ -282,6 +317,12 @@ case $rec_type in
 	echo "Record type not found.";exit;;
 esac
 
+# Barcode lookups only make sense for record types that have a barcode
+if [[ ${use_barcodes} == "yes" && ${rec_type} != "items" && ${rec_type} != "inventory-items" && ${rec_type} != "users" ]];then
+	echo "The -b option is only supported for record types: items, inventory-items, users"
+	exit 1
+fi
+
 rm -f ${rec_type}.json
 t=0
 lastset=0
@@ -296,16 +337,31 @@ while mapfile -t -n $((${batchsize} * ${recsperconn})) ids && ((${#ids[@]})); do
 	if [[ $indivrecord -ne 1 ]];then
 		querystrings=()
 		if [[ $postmode -eq 1 ]];then
-			# CQL for the POST body: id==(a or b or c)
+			# CQL for the POST body: id==(a or b or c) or barcode==("a" or "b" or "c")
 			for ((start=0; start<${#ids[@]}; start+=batchsize));do
-				idstring="${ids[@]:start:batchsize}"
-				querystrings+=("id==(${idstring// / or })")
+				idstring=$(joinids "${ids[@]:start:batchsize}")
+				querystrings+=("${idfield}==(${idstring})")
 			done
 			getbatchpost ${t} "${querystrings[@]}" &
 		else
 			for ((start=0; start<${#ids[@]}; start+=batchsize));do
-				idstring="${ids[@]:start:batchsize}"
-				querystrings+=("query=id=${idstring// /${querydelim}}")
+				if [[ ${use_barcodes} == "yes" ]];then
+					# Barcodes are URL-encoded and double-quoted (%22) for the GET query string
+					idstring=""
+					for x in "${ids[@]:start:batchsize}";do
+						x="${x//%/%25}"
+						x="${x// /%20}"
+						x="${x//&/%26}"
+						x="${x//#/%23}"
+						x="${x//+/%2B}"
+						if [[ -n ${idstring} ]];then idstring+="${querydelim}";fi
+						idstring+="%22${x}%22"
+					done
+					querystrings+=("query=${idfield}==${idstring}")
+				else
+					idstring="${ids[@]:start:batchsize}"
+					querystrings+=("query=${idfield}=${idstring// /${querydelim}}")
+				fi
 			done
 			getbatch ${t} "${querystrings[@]}" &
 		fi

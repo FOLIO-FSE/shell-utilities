@@ -16,6 +16,7 @@ batchsize=10
 recsperconn=10
 accept="text/plain"
 sleep="no"
+setmatchedid="no"
 
 outfile="${recordtype}_posting.log"
 rm -f "${outfile}"
@@ -54,11 +55,18 @@ postrecord() {
 	shift
 	local records=("$@")
 	local record
+	local fixed
 	local apicall
 	local args=()
 	local i=0
 
 	for record in "${records[@]}";do
+		# For SRS records, set .matchedId to .parsedRecord.id before PUT
+		if [[ ${setmatchedid} == "yes" ]];then
+			fixed=$(printf '%s' "${record}" | jq -c '.matchedId = .parsedRecord.id' 2>/dev/null)
+			if [[ -n ${fixed} ]];then record="${fixed}";fi
+		fi
+
 		printf '%s\n' "${record}" > "tmp_payload.${seq}.${i}"
 
 		if [[ ${i} -gt 0 ]];then args+=(--next);fi
@@ -210,6 +218,7 @@ case $recordtype in
 "srs")
 	batchsize=5
 	operation="PUT"
+	setmatchedid="yes"
 	recordtype="source-storage/records"
         ;;
 "statcodes")
@@ -268,4 +277,3 @@ done < ${infile}
 
 echo "Finished processing $numrecs ${recordtype} records."
 echo "API output has been sent to ${outfile}"
-

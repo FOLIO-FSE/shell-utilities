@@ -34,17 +34,18 @@ batchsize=500
 
 # records from failed batches are retried individually: retrybatchsize connections at a time, recsperconn records per connection
 retrybatchsize=6
-recsperconn=10
+recsperconn=25
 
-# fields copied from the stored record when retrying: _version always, and status for items
-keepcurrent='._version = $current[0]._version'
+# for items, the stored status is also kept when refreshing so circulation isn't disrupted
+keepstatus=0
 if [[ ${rec_type} == "items" ]];then
-	keepcurrent='._version = $current[0]._version | .status = $current[0].status'
+	keepstatus=1
 fi
 
 outfile="${rec_type}_update.log"
 errfile="${rec_type}_errors.json"   # all records from batches that failed to POST
 failfile="${rec_type}_failed.json"  # records that still failed after the individual retry
+refreshfile="${rec_type}_errors_refreshed.tsv"  # METHOD<TAB>record; _version refreshed from the stored records
 infile=${1}.json
 
 if [[ ! -f "${infile}" ]]; then
@@ -52,61 +53,47 @@ if [[ ! -f "${infile}" ]]; then
 	exit
 fi
 
-rm -f ${outfile} ${errfile} ${failfile}
+rm -f ${outfile} ${errfile} ${failfile} ${refreshfile}
 
-# retrieves each record's current _version and PUTs the record back (POSTs it if it doesn't exist)
+# PUTs (or POSTs, for records that don't exist yet) each record individually.
+# Each argument is a line from ${refreshfile}: METHOD<TAB>record
 retryrecord() {
 	local seq=${1}
 	shift
-	local records=("$@")
+	local lines=("$@")
 	local ids=()
-	local getargs=()
+	local recs=()
+	local methods=()
 	local putargs=()
-	local getcodes=()
 	local putcodes=()
 	local sent=()
-	local id
 	local i
 	local k
-	local code
+	local id
+	local rec
 	local method
+	local code
 	local url
 
-	for ((i=0; i<${#records[@]}; i++));do
-		id=$(jq -r .id <<< "${records[i]}" 2>/dev/null)
+	for ((i=0; i<${#lines[@]}; i++));do
+		method=${lines[i]%%$'\t'*}
+		rec=${lines[i]#*$'\t'}
+		methods+=("${method}")
+		recs+=("${rec}")
+		id=$(jq -r '.id // empty' <<< "${rec}" 2>/dev/null)
 		ids+=("${id}")
 
-		if [[ ${#getargs[@]} -gt 0 ]];then getargs+=(--next);fi
-		getargs+=(-s -o "tmp_retry_get.${seq}.${i}" -w '%{http_code}\n' -X GET -H "Accept: application/json" -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" "${okapi_url}/${storage}/${id}")
-	done
-
-	mapfile -t getcodes < <(curl "${getargs[@]}")
-
-	for ((i=0; i<${#records[@]}; i++));do
-		id=${ids[i]}
-		code=${getcodes[i]:-000}
-
-		if [[ -z ${id} || ${id} == "null" ]];then
-			echo "Record has no id: $(head -c 200 <<< "${records[i]}")" >> "tmp_retry_log.${seq}"
-			printf '%s\n' "${records[i]}" >> "tmp_retry_failed.${seq}"
-			continue
-		fi
-
-		if [[ ${code} == "200" ]];then
-			# existing record: take its current _version (and for items, its current status so circulation isn't disrupted)
-			jq -c --slurpfile current "tmp_retry_get.${seq}.${i}" "${keepcurrent}"' | del(.metadata) |del(.holdingsItems) |del(.bareHoldingsItems)' <<< "${records[i]}" > "tmp_retry_put.${seq}.${i}"
-			method="PUT"
+		if [[ ${method} == "PUT" ]];then
 			url="${okapi_url}/${storage}/${id}"
-		elif [[ ${code} == "404" ]];then
-			# record doesn't exist yet: create it, as the upsert would have
-			jq -c 'del(._version) | del(.metadata) |del(.holdingsItems) |del(.bareHoldingsItems)' <<< "${records[i]}" > "tmp_retry_put.${seq}.${i}"
-			method="POST"
+		elif [[ ${method} == "POST" ]];then
 			url="${okapi_url}/${storage}"
 		else
-			echo "${id} could not be retrieved (HTTP ${code}): $(tr -d '\n' < "tmp_retry_get.${seq}.${i}" 2>/dev/null)" >> "tmp_retry_log.${seq}"
-			printf '%s\n' "${records[i]}" >> "tmp_retry_failed.${seq}"
+			echo "Record has no id: $(head -c 200 <<< "${rec}")" >> "tmp_retry_log.${seq}"
+			printf '%s\n' "${rec}" >> "tmp_retry_failed.${seq}"
 			continue
 		fi
+
+		printf '%s\n' "${rec}" > "tmp_retry_put.${seq}.${i}"
 
 		if [[ ${#putargs[@]} -gt 0 ]];then putargs+=(--next);fi
 		putargs+=(--http1.1 -s -o "tmp_retry_resp.${seq}.${i}" -w '%{http_code}\n' -X ${method} -H "Content-type: application/json" -H "Accept: text/plain" -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" --data-binary "@tmp_retry_put.${seq}.${i}" "${url}")
@@ -122,12 +109,12 @@ retryrecord() {
 		code=${putcodes[k]:-000}
 
 		if [[ ${code} != 2* ]];then
-			echo "${ids[i]} failed (HTTP ${code}): $(tr -d '\n' < "tmp_retry_resp.${seq}.${i}" 2>/dev/null)" >> "tmp_retry_log.${seq}"
-			printf '%s\n' "${records[i]}" >> "tmp_retry_failed.${seq}"
+			echo "${ids[i]} failed (${methods[i]}, HTTP ${code}): $(tr -d '\n' < "tmp_retry_resp.${seq}.${i}" 2>/dev/null)" >> "tmp_retry_log.${seq}"
+			printf '%s\n' "${recs[i]}" >> "tmp_retry_failed.${seq}"
 		fi
 	done
 
-	rm -f tmp_retry_get.${seq}.* tmp_retry_put.${seq}.* tmp_retry_resp.${seq}.*
+	rm -f tmp_retry_put.${seq}.* tmp_retry_resp.${seq}.*
 }
 
 counter=0
@@ -163,10 +150,16 @@ echo "Processed ${numrecs} records. Output was written to ${outfile}"
 
 if [[ -s ${errfile} ]];then
 	numerrs=$(wc -l < ${errfile})
-	echo "${numerrs} records from failed batches were copied to ${errfile}. Retrying them individually"
+	echo "${numerrs} records from failed batches were copied to ${errfile}."
+
+	# Step 1: look up the stored records by id (batches of 500) via <storage>/retrieve and
+	# refresh _version (and item status) so the individual retries don't fail on a version conflict.
+	# Records found in storage are marked PUT; records not found are marked POST (with _version removed).
+	echo "Refreshing _version from the stored records"
 
 	counter=0
-	while mapfile -t -n $((${retrybatchsize} * ${recsperconn})) folio_recs && ((${#folio_recs[@]})); do
+	while mapfile -t -n ${batchsize} folio_recs && ((${#folio_recs[@]})); do
+		counter=$(($counter + ${#folio_recs[@]}))
 
 		if [[ $SECONDS -gt 500 ]]; then
 			auth 2>/dev/null || authn 2>/dev/null
@@ -174,23 +167,82 @@ if [[ -s ${errfile} ]];then
 			SECONDS=1
 		fi
 
-		seq=0
-		for ((start=0; start<${#folio_recs[@]}; start+=recsperconn));do
-			group=("${folio_recs[@]:start:recsperconn}")
-			retryrecord "${seq}" "${group[@]}" &
-			counter=$(($counter + ${#group[@]}))
-			seq=$(($seq + 1))
-		done
-		wait
+		printf '%s\n' "${folio_recs[@]}" | jq -nc --argjson lim ${#folio_recs[@]} '
+			[inputs | .id? | select(type == "string")] as $ids
+			| if ($ids | length) == 0 then empty
+			  else { query: ("id==(" + ($ids | map(@json) | join(" or ")) + ")"), limit: $lim }
+			  end' > tmp_retrieve_req 2>/dev/null
 
-		cat tmp_retry_log.* >> ${outfile} 2>/dev/null
-		cat tmp_retry_failed.* >> ${failfile} 2>/dev/null
-		rm -f tmp_retry_log.* tmp_retry_failed.*
+		if [[ -s tmp_retrieve_req ]];then
+			httpcode=$(curl --http1.1 -s -o tmp_retrieve_resp -w '%{http_code}' -X POST -H "Content-type: application/json" -H "Accept: application/json" -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" --data-binary @tmp_retrieve_req "${okapi_url}/${storage}/retrieve")
+		else
+			echo '{}' > tmp_retrieve_resp
+			httpcode=200
+		fi
 
-		printf "Retrying record %s of %s\r" $counter $numerrs
+		if [[ ${httpcode} != 2* ]];then
+			# can't determine current versions for this group: don't attempt them blindly
+			{ echo "${storage}/retrieve failed (HTTP ${httpcode}); ${#folio_recs[@]} records not retried: $(tr -d '\n' < tmp_retrieve_resp 2>/dev/null | head -c 500)"; } >> ${outfile}
+			printf '%s\n' "${folio_recs[@]}" >> ${failfile}
+		else
+			printf '%s\n' "${folio_recs[@]}" | jq -r --slurpfile r tmp_retrieve_resp --arg LABEL "${label}" --argjson keepstatus ${keepstatus} '
+				($r[0][$LABEL] // [] | map({ key: .id, value: . }) | from_entries) as $cur
+				| . as $rec
+				| ($rec.id? // null) as $id
+				| if ($id | type) != "string" then
+					"NOID\t" + ($rec | tojson)
+				  elif $cur[$id] then
+					$cur[$id] as $c
+					| "PUT\t" + ($rec
+						| (if $c._version != null then ._version = $c._version else del(._version) end)
+						| (if $keepstatus == 1 and $c.status != null then .status = $c.status else . end)
+						| del(.metadata) | del(.holdingsItems) | del(.bareHoldingsItems)
+						| tojson)
+				  else
+					"POST\t" + ($rec | del(._version) | del(.metadata) | del(.holdingsItems) | del(.bareHoldingsItems) | tojson)
+				  end' >> ${refreshfile}
+		fi
+
+		printf "Looking up record %s of %s\r" $counter $numerrs
 	done < ${errfile}
-
 	echo
+
+	rm -f tmp_retrieve_req tmp_retrieve_resp
+
+	# Step 2: retry the refreshed records individually
+	if [[ -s ${refreshfile} ]];then
+		echo "Retrying records individually"
+
+		numretry=$(wc -l < ${refreshfile})
+		counter=0
+		while mapfile -t -n $((${retrybatchsize} * ${recsperconn})) folio_recs && ((${#folio_recs[@]})); do
+
+			if [[ $SECONDS -gt 500 ]]; then
+				auth 2>/dev/null || authn 2>/dev/null
+				okapi_token=$(cat okapi.token)
+				SECONDS=1
+			fi
+
+			seq=0
+			for ((start=0; start<${#folio_recs[@]}; start+=recsperconn));do
+				group=("${folio_recs[@]:start:recsperconn}")
+				retryrecord "${seq}" "${group[@]}" &
+				counter=$(($counter + ${#group[@]}))
+				seq=$(($seq + 1))
+			done
+			wait
+
+			cat tmp_retry_log.* >> ${outfile} 2>/dev/null
+			cat tmp_retry_failed.* >> ${failfile} 2>/dev/null
+			rm -f tmp_retry_log.* tmp_retry_failed.*
+
+			printf "Retrying record %s of %s\r" $counter $numretry
+		done < ${refreshfile}
+		echo
+	fi
+
+	rm -f ${refreshfile}
+
 	if [[ -s ${failfile} ]];then
 		echo "$(wc -l < ${failfile}) records still failed and were written to ${failfile}. See ${outfile} for details"
 	else

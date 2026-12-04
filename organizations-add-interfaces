@@ -3,85 +3,124 @@ auth 2>/dev/null || authn 2>/dev/null
 tenant=$(cat tenant)
 okapi_url=$(cat okapi.url)
 okapi_token=$(cat okapi.token)
+SECONDS=1
 
 infile="interfaces.tsv"
 
+# Column order in interfaces.tsv (tab separated):
+#   org  interface_name  uri  user  password  notes  category
+# category must be exactly one of: Admin, Reports, Other, Orders, Invoices, End user
+
+# POST a JSON body. Prints the response body; returns non-zero on a non-2xx status.
+post_json() {
+  local url="$1" body="$2" resp code
+  resp=$(curl --http1.1 -s -w '\n%{http_code}' -X POST \
+    -H "Content-type: application/json" \
+    -H "X-Okapi-Tenant: ${tenant}" \
+    -H "x-okapi-token: ${okapi_token}" \
+    -d "${body}" "${url}")
+  code="${resp##*$'\n'}"
+  echo "${resp%$'\n'*}"
+  [[ "${code}" =~ ^2 ]]
+}
+
 add_interface() {
+  # jq builds the JSON, so every value is escaped exactly once.
+  interface=$(jq -n \
+    --arg category "${category}" \
+    --arg name "${interface_name}" \
+    --arg uri "${uri}" \
+    --arg notes "${notes}" \
+    --arg id "${interface_id}" \
+    '{type: [$category], name: $name, uri: $uri, notes: $notes, id: $id}')
 
-IFS='' read -r -d '' credentials << EndOfCredentials
-{
-  "username": ${user},
-  "password": ${password},
-  "interfaceId": "${interface_id}"
-}
-EndOfCredentials
+  credentials=$(jq -n \
+    --arg username "${user}" \
+    --arg password "${password}" \
+    --arg id "${interface_id}" \
+    '{username: $username, password: $password, interfaceId: $id}')
 
+  if ! apiinterface=$(post_json "${okapi_url}/organizations-storage/interfaces" "${interface}"); then
+    echo "FAILED creating interface for ${org} (line ${lineno}): ${apiinterface}"
+    return 1
+  fi
 
-IFS='' read -r -d '' interface << EndOfInterface
-{
-  "type": [
-    "${category}"
-  ],
-  "name": "${interface_name}",
-  "uri": ${uri},
-  "notes": ${notes},
-  "id": "${interface_id}"
-}
-EndOfInterface
-
-apiinterface=$(curl --http1.1 -s -w '\n' -X POST -H "Content-type: application/json" -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" -d "${interface}" "${okapi_url}/organizations-storage/interfaces")
-
-apicreds=$(curl --http1.1 -s -w '\n' -X POST -H "Content-type: application/json" -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" -d "${credentials}" "${okapi_url}/organizations-storage/interfaces/${interface_id}/credentials")
-
+  if ! apicreds=$(post_json "${okapi_url}/organizations-storage/interfaces/${interface_id}/credentials" "${credentials}"); then
+    echo "FAILED creating credentials for ${org} (line ${lineno}): ${apicreds}"
+    return 1
+  fi
 }
 
-while IFS=$'\n' read -r line;do
-        line=$(tr "\t" "^" <<< ${line})
+# Tabs are swapped for the ASCII unit separator (0x1f). Unlike tab, it is not
+# treated as whitespace by `read`, so empty columns (e.g. blank notes) keep
+# their position instead of collapsing.
+sep=$'\x1f'
+lineno=0
 
-	org=interface_name=uri=user=password=notes=category=""
-	
-	IFS=$'^' read -r org interface_name uri user password notes category <<< ${line}
+while IFS= read -r line || [[ -n "${line}" ]]; do
+  lineno=$((lineno + 1))
+  line="${line%$'\r'}"              # tolerate Windows line endings
+  [[ -z "${line}" ]] && continue    # skip blank lines
 
-	uri=$(echo -n ${uri} | jq -aRs .)
-	user=$(echo -n ${user} | jq -aRs .)
-	password=$(echo -n ${password} | jq -aRs .)
+	if [[ $SECONDS -gt 500 ]]; then
+		auth 2>/dev/null || authn 2>/dev/null
+		okapi_token=$(cat okapi.token)
+		SECONDS=1
+	fi
 
-	notes=$(echo -n ${notes} | jq -aRs .)
+  line=$(tr '\t' "${sep}" <<< "${line}")
 
-	#category = [Admin, Reports, Other, Orders, Invoices, End user]
+  org="" interface_name="" uri="" user="" password="" notes="" category=""
+  IFS="${sep}" read -r org interface_name uri user password notes category <<< "${line}"
 
-	interface_id=$(uuidgen)
-	
-	apicall=$(curl -G -s -w '\n' -X GET \
-	  -H "Accept: application/json" \
-	  -H "X-Okapi-Tenant: ${tenant}" \
-	  -H "x-okapi-token: ${okapi_token}" \
-	  --data-urlencode "query=code=${org}" \
-	  "${okapi_url}/organizations/organizations")
-	
-	
-	organization=$(echo $apicall |jq .organizations[])
-	org_uuid=$(echo ${organization} |jq -r .id)
+  # Trim stray whitespace around the category
+  category=$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' <<< "${category}")
 
-        if [[ ! ${org_uuid} =~ [a-f] ]];then
-                echo "No organization found for ${org}"
-                continue
-        fi
-	
-	add_interface
-	
-	updated_org=$(echo ${organization} | jq ".interfaces += [ \"${interface_id}\"]")
-	
-	apicall=$(curl --http1.1 -s -w '\n' -X PUT \
-	  -H "Content-type: application/json" \
-	  -H "Accept: text/plain" \
-	  -H "X-Okapi-Tenant: ${tenant}" \
-	  -H "x-okapi-token: ${okapi_token}" \
-	  -d "${updated_org}" \
-	  ${okapi_url}/organizations-storage/organizations/${org_uuid})
+  case "${category}" in
+    Admin|Reports|Other|Orders|Invoices|"End user") ;;
+    *)
+      echo "Skipping line ${lineno} (${org}): invalid category '${category}'."
+      echo "  Expected one of: Admin, Reports, Other, Orders, Invoices, End user."
+      echo "  Fields found: $(awk -F"${sep}" '{print NF}' <<< "${line}") (expected 7)"
+      continue
+      ;;
+  esac
 
-echo $apiinterface 
-echo $apicredentials 
-echo $apicall 
+  interface_id=$(uuidgen)
 
-done < ${infile}
+  apicall=$(curl -G -s -X GET \
+    -H "Accept: application/json" \
+    -H "X-Okapi-Tenant: ${tenant}" \
+    -H "x-okapi-token: ${okapi_token}" \
+    --data-urlencode "query=code==\"${org}\"" \
+    "${okapi_url}/organizations/organizations")
+
+  organization=$(jq '.organizations[0]' <<< "${apicall}")
+  org_uuid=$(jq -r '.id // empty' <<< "${organization}")
+
+  if [[ -z "${org_uuid}" ]]; then
+    echo "No organization found for ${org} (line ${lineno})"
+    continue
+  fi
+
+  # Don't touch the organization unless both the interface and credentials were created
+  add_interface || continue
+
+  updated_org=$(jq --arg id "${interface_id}" '.interfaces += [$id]' <<< "${organization}")
+
+  apicall=$(curl --http1.1 -s -w '\n%{http_code}' -X PUT \
+    -H "Content-type: application/json" \
+    -H "Accept: text/plain" \
+    -H "X-Okapi-Tenant: ${tenant}" \
+    -H "x-okapi-token: ${okapi_token}" \
+    -d "${updated_org}" \
+    "${okapi_url}/organizations-storage/organizations/${org_uuid}")
+
+  code="${apicall##*$'\n'}"
+  if [[ "${code}" =~ ^2 ]]; then
+    echo "OK: ${org} (line ${lineno}) -> interface ${interface_id}"
+  else
+    echo "FAILED updating organization ${org} (line ${lineno}), HTTP ${code}: ${apicall%$'\n'*}"
+  fi
+
+done < "${infile}"

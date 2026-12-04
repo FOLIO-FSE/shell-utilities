@@ -211,6 +211,9 @@ case $rec_type in
 "financedata")
 	rec_type="fyFinanceData"
 	endpoint="finance/finance-data";;
+"finepolicies")
+	rec_type="overdueFinePolicies"
+	endpoint="overdue-fines-policies";;
 "fines")
 	rec_type="feefineactions"
 	endpoint="feefineactions";;

@@ -22,12 +22,106 @@ HEADERS=(-H "Accept: application/vnd.github+json" -H "User-Agent: schema-get")
 [[ -n "${GITHUB_TOKEN:-}" ]] && HEADERS+=(-H "Authorization: Bearer $GITHUB_TOKEN")
 
 # ----------------------------
+# EXAMPLE GENERATOR (jq)
+# ----------------------------
+# Decision order for every node:
+#   1. schema-driven (known $refs, enum, format, pattern, explicit type)
+#   2. key-name heuristic (*Id / id) ONLY for nodes with no usable type info
+# <<JQ_GEN_START>>
+read -r -d '' JQ_GEN <<'JQEOF' || true
+def uuid: "00000000-0000-0000-0000-000000000000";
+def sampledate: "2026-01-01T12:00:00Z";
+
+# Key-name heuristic: "id" and "*Id" are UUIDs unless listed here.
+# Add fields here that end in Id but are NOT UUIDs.
+def not_uuid_keys: ["externalSystemId", "countryId", "preferredContactTypeId"];
+def is_uuid_key:
+  . as $k
+  | ($k == "id" or ($k | test("Id$")))
+    and ((not_uuid_keys | index($k)) == null);
+
+def is_uuid_ref: test("uuid\\.(json|schema)$");
+def is_uuid_pattern: test("\\[a-fA-F0-9\\]\\{8\\}");
+
+# first non-null type, whether "type" is a string or an array
+def jtype:
+  (.type? // null)
+  | if type == "array" then (map(select(. != "null")) | .[0]) else . end;
+
+def gen($full; $k):
+  if type != "object" then "string"
+  else
+    jtype as $t
+    | ((.["$ref"]? // "") | tostring) as $ref
+    | (has("properties")) as $hasprops
+
+    # ---- well-known shared refs (not resolved remotely) ----
+    | if ($ref | test("metadata\\.schema$")) then
+        { createdDate: sampledate, createdByUserId: uuid,
+          updatedDate: sampledate, updatedByUserId: uuid }
+      elif ($ref | test("tags\\.schema$")) then
+        { tagList: ["string"] }
+      elif ($ref | is_uuid_ref) then uuid
+
+      # ---- enums: a single member, not the whole list ----
+      elif has("enum") then (.enum[0])
+
+      # ---- arrays: one sample element when we can build one ----
+      elif ($t == "array" or has("items")) then
+        ((.items? // {}) | if type == "object" then . else {} end) as $it
+        | ($it | jtype) as $it_t
+        | if ($it | has("enum")) then [ $it.enum[0] ]
+          elif ($it | has("properties")) then [ ($it | gen($full; "")) ]
+          elif ($it_t == "string" or $it_t == "integer" or $it_t == "number" or $it_t == "boolean")
+               and (($it | has("$ref")) | not) then [ ($it | gen($full; "")) ]
+          elif ((($it["$ref"]? // "") | tostring) | is_uuid_ref) then [ uuid ]
+          else []
+          end
+
+      # ---- scalars with explicit types ----
+      elif $t == "boolean" then false
+      elif $t == "integer" or $t == "number" then 0
+
+      # ---- objects ----
+      elif $hasprops then
+        (.properties // {}) as $props
+        | (.required // []) as $req
+        | if $full then
+            reduce ($props | keys_unsorted[]) as $p (
+              {}; . + { ($p): ($props[$p] | gen($full; $p)) })
+          else
+            reduce $req[] as $p (
+              {}; . + { ($p): ($props[$p] | gen($full; $p)) })
+          end
+      elif ($ref != "") then
+        "<" + ($t // "ref") + ":" + $ref + ">"
+      elif $t == "object" then {}
+
+      # ---- strings: schema says what they are ----
+      elif (.format? == "uuid") then uuid
+      elif (.format? == "date-time") then sampledate
+      elif ((.pattern? // "") | is_uuid_pattern) then uuid
+      elif (.pattern? != null) then .pattern
+      # plain string with no format/pattern/enum: fall back to key name
+      elif $t == "string" then (if ($k | is_uuid_key) then uuid else "string" end)
+
+      # ---- untyped node: key-name heuristic ----
+      elif ($k | is_uuid_key) then uuid
+      else "string"
+      end
+  end;
+
+gen($full; "")
+JQEOF
+# <<JQ_GEN_END>>
+
+# ----------------------------
 # MODULE RESOLUTION
 # ----------------------------
 Q=$(echo "$QUERY" | tr '[:upper:]' '[:lower:]')
 BASE="${Q#mod-}"
 
-# ✅ normalize common singular inputs
+# normalize common singular inputs
 case "$BASE" in
   order-storage) BASE="orders-storage" ;;
   order) BASE="orders" ;;
@@ -74,7 +168,7 @@ RAML_FILES=$(curl -s "${HEADERS[@]}" \
   | jq -r '.[]? | select(.name|endswith(".raml")) | .path')
 
 # ----------------------------
-# FIND SCHEMA (FINAL FIXED)
+# FIND SCHEMA
 # ----------------------------
 find_schema() {
   local name="$1"
@@ -87,17 +181,17 @@ find_schema() {
     CONTENT=$(curl -s \
       "https://raw.githubusercontent.com/folio-org/$MODULE/$BRANCH/$file")
 
-		SCHEMAS=$(echo "$CONTENT" \
-	  | grep -Eo '(schemas/[A-Za-z0-9._-]+\.json|[A-Za-z0-9._-]+\.json)' \
-  	| grep -vE '\.raml|\.md|\.yaml|\.yml' \
-  	| sort -u || true)
+    SCHEMAS=$(echo "$CONTENT" \
+      | grep -Eo '(schemas/[A-Za-z0-9._-]+\.json|[A-Za-z0-9._-]+\.json)' \
+      | grep -vE '\.raml|\.md|\.yaml|\.yml' \
+      | sort -u || true)
 
-		# ✅ Ensure direct name is always a candidate
-		REQUESTED_FILE="${name}.json"
-		
-		if ! echo "$SCHEMAS" | grep -q "$REQUESTED_FILE"; then
-		  SCHEMAS="$SCHEMAS"$'\n'"$REQUESTED_FILE"
-		fi
+    # Ensure direct name is always a candidate
+    REQUESTED_FILE="${name}.json"
+
+    if ! echo "$SCHEMAS" | grep -q "$REQUESTED_FILE"; then
+      SCHEMAS="$SCHEMAS"$'\n'"$REQUESTED_FILE"
+    fi
 
     for s in $SCHEMAS; do
       fname=$(basename "$s")
@@ -105,27 +199,18 @@ find_schema() {
 
       score=0
 
-      # ✅ exact match
       [[ "$base" == "$name" ]] && score=200
-
-      # ✅ direct path match
       [[ "$s" == *"$name.json" ]] && score=180
-
-      # ✅ composite
       [[ "$base" == "composite_$name" ]] && score=150
-
-      # ✅ prefix match
       [[ "$base" == "$name"* ]] && score=100
-
-      # ✅ contains fallback
       [[ "$base" == *"$name"* ]] && score=10
 
-      # ❗ penalize collections heavily
+      # penalize collections heavily
       if [[ "$base" == *_collection ]]; then
         score=$((score - 150))
       fi
 
-      # ✅ prefer shorter names
+      # prefer shorter names
       score=$((score - ${#base} / 5))
 
       if (( score > best_score )); then
@@ -149,109 +234,85 @@ fetch_schema() {
   local path="$1"
   local file="$2"
   local tmp="$3"
-# normalize file to just filename
-file=$(basename "$file")
+  local HTTP URL
 
+  # normalize file to just filename
+  file=$(basename "$file")
 
-# ----------------------------
-# ✅ KNOWN SPECIAL CASES (FAST PATH)
-# ----------------------------
-case "${MODULE}:${file}" in
-  # ✅ organizations
-  mod-organizations-storage:organization.json | mod-organizations:organization.json)
-    URL="https://raw.githubusercontent.com/folio-org/data-import-processing-core/master/ramls/settings/organization.json"
-    HTTP=$(curl -s -w "%{http_code}" -o "$tmp" "$URL")
-    if [[ "$HTTP" == "200" ]]; then
-      echo "$URL"
-      return 0
-    fi
-    ;;
+  # Known special cases (fast path)
+  case "${MODULE}:${file}" in
+    mod-organizations-storage:organization.json | mod-organizations:organization.json)
+      URL="https://raw.githubusercontent.com/folio-org/data-import-processing-core/master/ramls/settings/organization.json"
+      HTTP=$(curl -s -w "%{http_code}" -o "$tmp" "$URL")
+      if [[ "$HTTP" == "200" ]]; then
+        echo "$URL"
+        return 0
+      fi
+      ;;
+  esac
 
-esac
-
-  # ----------------------------
-  # ✅ 1. Try module repo paths
-  # ----------------------------
-  URL1="https://raw.githubusercontent.com/folio-org/$MODULE/$BRANCH/ramls/$file"
-  HTTP=$(curl -s -w "%{http_code}" -o "$tmp" "$URL1")
-
+  # 1. module ramls/
+  URL="https://raw.githubusercontent.com/folio-org/$MODULE/$BRANCH/ramls/$file"
+  HTTP=$(curl -s -w "%{http_code}" -o "$tmp" "$URL")
   if [[ "$HTTP" == "200" ]]; then
-    echo "$URL1"
-    return
+    echo "$URL"
+    return 0
   fi
 
-	# ----------------------------
-	# ✅ Try schemas/ directory (CRITICAL for inventory)
-	# ----------------------------
-	URL_SCHEMAS="https://raw.githubusercontent.com/folio-org/$MODULE/$BRANCH/ramls/schemas/$file"
-	# ----------------------------
-	# ✅ Try nested schemas subdirs (inventory pattern)
-	# ----------------------------
-	if [[ "$MODULE" == "mod-inventory-storage" ]]; then
-		for subdir in holdings-storage item-storage instance-storage; do
-		  URL_SUB="https://raw.githubusercontent.com/folio-org/$MODULE/$BRANCH/ramls/schemas/$subdir/$file"
-		  HTTP=$(curl -s -w "%{http_code}" -o "$tmp" "$URL_SUB")
-		
-		  if [[ "$HTTP" == "200" ]]; then
-		    echo "$URL_SUB"
-		    return 0
-		  fi
-		done
-	fi
-
-	HTTP=$(curl -s -w "%{http_code}" -o "$tmp" "$URL_SCHEMAS")
-	
-	if [[ "$HTTP" == "200" ]]; then
-	  echo "$URL_SCHEMAS"
-	  return 0
-	fi
-
-  URL2="https://raw.githubusercontent.com/folio-org/$MODULE/$BRANCH/ramls/$path"
-  HTTP=$(curl -s -w "%{http_code}" -o "$tmp" "$URL2")
-
-  if [[ "$HTTP" == "200" ]]; then
-    echo "$URL2"
-    return
+  # 2. nested schema subdirs (inventory pattern)
+  if [[ "$MODULE" == "mod-inventory-storage" ]]; then
+    for subdir in holdings-storage item-storage instance-storage; do
+      URL="https://raw.githubusercontent.com/folio-org/$MODULE/$BRANCH/ramls/schemas/$subdir/$file"
+      HTTP=$(curl -s -w "%{http_code}" -o "$tmp" "$URL")
+      if [[ "$HTTP" == "200" ]]; then
+        echo "$URL"
+        return 0
+      fi
+    done
   fi
 
-# ----------------------------
-# ✅ 2. acq-models fallback (improved)
-# ----------------------------
-local base_module="${MODULE#mod-}"
-base_module="${base_module%-storage}"
+  # 3. ramls/schemas/
+  URL="https://raw.githubusercontent.com/folio-org/$MODULE/$BRANCH/ramls/schemas/$file"
+  HTTP=$(curl -s -w "%{http_code}" -o "$tmp" "$URL")
+  if [[ "$HTTP" == "200" ]]; then
+    echo "$URL"
+    return 0
+  fi
 
-# ✅ try base module
-URL3="https://raw.githubusercontent.com/folio-org/acq-models/master/mod-${base_module}/schemas/$file"
-HTTP=$(curl -s -w "%{http_code}" -o "$tmp" "$URL3")
+  # 4. path as referenced in the RAML
+  URL="https://raw.githubusercontent.com/folio-org/$MODULE/$BRANCH/ramls/$path"
+  HTTP=$(curl -s -w "%{http_code}" -o "$tmp" "$URL")
+  if [[ "$HTTP" == "200" ]]; then
+    echo "$URL"
+    return 0
+  fi
 
-if [[ "$HTTP" == "200" ]]; then
-  echo "$URL3"
-  return 0
-fi
+  # 5. acq-models fallback
+  local base_module="${MODULE#mod-}"
+  base_module="${base_module%-storage}"
 
-# ✅ ✅ NEW: try storage variant
-URL4="https://raw.githubusercontent.com/folio-org/acq-models/master/mod-${base_module}-storage/schemas/$file"
-HTTP=$(curl -s -w "%{http_code}" -o "$tmp" "$URL4")
+  URL="https://raw.githubusercontent.com/folio-org/acq-models/master/mod-${base_module}/schemas/$file"
+  HTTP=$(curl -s -w "%{http_code}" -o "$tmp" "$URL")
+  if [[ "$HTTP" == "200" ]]; then
+    echo "$URL"
+    return 0
+  fi
 
-if [[ "$HTTP" == "200" ]]; then
-  echo "$URL4"
-  return 0
-fi
+  URL="https://raw.githubusercontent.com/folio-org/acq-models/master/mod-${base_module}-storage/schemas/$file"
+  HTTP=$(curl -s -w "%{http_code}" -o "$tmp" "$URL")
+  if [[ "$HTTP" == "200" ]]; then
+    echo "$URL"
+    return 0
+  fi
 
   echo ""
 }
 
 # ============================
-# SCHEMA MODE
-# ============================
-# ============================
-# ✅ SCHEMA MODE (LIST + FETCH)
+# SCHEMA MODE (LIST + FETCH)
 # ============================
 if [[ "${MODE:-}" == "schema" ]]; then
 
-  # ----------------------------
-  # ✅ LIST SCHEMAS
-  # ----------------------------
   if [[ -z "${ARG:-}" ]]; then
     echo
     echo "📦 Available schemas:"
@@ -263,7 +324,7 @@ if [[ "${MODE:-}" == "schema" ]]; then
 
       echo "$CONTENT" \
         | grep -Eo '(schemas/[A-Za-z0-9_./-]+\.json|[A-Za-z0-9_./-]+\.json)' \
-				| grep -vE '\.raml|\.md|\.yaml|\.yml' \
+        | grep -vE '\.raml|\.md|\.yaml|\.yml' \
         | sed -E 's#.*/##; s#\.json##'
     done | sort -u
 
@@ -274,17 +335,14 @@ if [[ "${MODE:-}" == "schema" ]]; then
     exit 0
   fi
 
-  # ----------------------------
-  # ✅ FETCH SINGLE SCHEMA
-  # ----------------------------
-  IFS="|" read SC_PATH SC_FILE <<< "$(find_schema "$ARG")"
+  IFS="|" read -r SC_PATH SC_FILE <<< "$(find_schema "$ARG")"
 
   if [[ -z "$SC_FILE" ]]; then
     echo "❌ schema not found"
     exit 1
   fi
 
-  TMP=$(/usr/bin/mktemp)
+  TMP=$(mktemp)
   URL=$(fetch_schema "$SC_PATH" "$SC_FILE" "$TMP")
 
   if [[ -z "$URL" ]]; then
@@ -312,64 +370,18 @@ if [[ "$MODE" == example* ]]; then
   FULL=true
   [[ "$MODE" == "example-min" ]] && FULL=false
 
-  IFS="|" read SC_PATH SC_FILE <<< "$(find_schema "$ARG")"
+  IFS="|" read -r SC_PATH SC_FILE <<< "$(find_schema "$ARG")"
   [[ -z "$SC_FILE" ]] && { echo "❌ schema not found"; exit 1; }
 
-  TMP=$(/usr/bin/mktemp)
+  TMP=$(mktemp)
   URL=$(fetch_schema "$SC_PATH" "$SC_FILE" "$TMP")
-  [[ -z "$URL" ]] && { echo "❌ fetch failed"; exit 1; }
+  [[ -z "$URL" ]] && { echo "❌ fetch failed"; rm -f "$TMP"; exit 1; }
 
   echo "🧪 $( $FULL && echo Full || echo Minimal ) payload for: $SC_FILE"
-	echo "🔗 Schema: $URL"
+  echo "🔗 Schema: $URL"
   echo
 
-  jq --argjson full "$FULL" '
-
-  def uuid: "00000000-0000-0000-0000-000000000000";
-
-  def gen($full; $k):
-
-    if has("items") or (.type? == "array") then []
-    elif has("enum") then .enum
-    elif (.type? == "boolean") then false
-    elif (.type? == "integer") then 0
-    elif (.type? == "number") then 0
-
-    elif has("properties") then
-      (.properties // {}) as $props
-      | (.required // []) as $req
-      | if $full then
-          reduce ($props | keys_unsorted[]) as $p (
-            {};
-            . + { ($p): ($props[$p] | gen($full; $p)) }
-          )
-        else
-          reduce $req[] as $p (
-            {};
-            . + { ($p): ($props[$p] | gen($full; $p)) }
-          )
-        end
-
-    else
-			if (has("$ref") and (.["$ref"] | test("uuid\\.json$"))) then
-				uuid
-      elif ($k|test("id$|Id$")) then
-				uuid
-			elif (.format? == "date-time") then
-				"2026-01-01T12:00:00Z"
-			elif (.type? == "object" and has("$ref")) then
-				"<object:" + .["$ref"] + ">"
-			elif (.type? == "string" and has("$ref")) then
-				"<string:" + .["$ref"] + ">"
-			elif (.type? == "string" and has("pattern")) then
-				.pattern
-			else
-				"string"
-			end
-    end;
-
-  gen($full; "")
-  ' "$TMP"
+  jq --argjson full "$FULL" "$JQ_GEN" "$TMP"
 
   rm -f "$TMP"
   exit 0

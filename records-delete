@@ -154,7 +154,7 @@ case $deletetype in
 	recordtype="orders-storage/po-lines";;
 "precedingsucceeding")
 	singlerecord="yes"
-	recordtype="preceding-suceeding-titles";;
+	recordtype="preceding-succeeding-titles";;
 "proxies")
 	recordtype="proxiesfor";;
 "requestprefs")

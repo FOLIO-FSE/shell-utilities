@@ -153,6 +153,7 @@ case $deletetype in
 "polines")
 	recordtype="orders-storage/po-lines";;
 "precedingsucceeding")
+	recsperconn=100
 	singlerecord="yes"
 	recordtype="preceding-suceeding-titles";;
 "proxies")

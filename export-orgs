@@ -1,0 +1,112 @@
+echo "Retrieving reference and org data"
+recordtypes=(
+	"categories"
+	"contacts"
+	"organizations"
+)
+
+for recordtype in "${recordtypes[@]}"; do
+	records-get ${recordtype}
+	sed -i 's/\\n//g; s/\\t//g' "${recordtype}.json"
+done
+
+echo
+jq -rc --arg delim $'\x1f' '[
+	.id, 
+	"\(.firstName)" // "",
+	"\(.lastName)" // "",
+	"\(.emails[0].value)" // "",
+	"\(.phoneNumbers[0].phoneNumber)" // "",
+	"\(.addresses[0].addressLine1)" // "",
+	"\(.addresses[0].addressLine2)" // "",
+	"\(.addresses[0].city)" // "",
+	"\(.addresses[0].stateRegion)" // "",
+	"\(.addresses[0].zipCode)" // "",
+	"\(.addresses[0].country)" // "",
+	"\(.categories[0])" // ""
+	]|join($delim)' contacts.json |sed 's/\x1f/\t/' > contact1.tsv
+
+jq -rc --arg delim $'\x1f' '[
+	.id, 
+	"\(.firstName)" // "",
+	"\(.lastName)" // "",
+	"\(.emails[1].value)" // "",
+	"\(.phoneNumbers[1].phoneNumber)" // "",
+	"\(.addresses[1].addressLine1)" // "",
+	"\(.addresses[1].addressLine2)" // "",
+	"\(.addresses[1].city)" // "",
+	"\(.addresses[1].stateRegion)" // "",
+	"\(.addresses[1].zipCode)" // "",
+	"\(.addresses[1].country)" // "",
+	"\(.categories[1])" // ""
+	]|join($delim)' contacts.json |sed 's/\x1f/\t/' > contact2.tsv
+
+jq -r '[.id, .value]|@tsv' categories.json > category.tsv
+jq -r '[.id, .code]|@tsv' organizations.json > vendor.tsv
+
+cp category.tsv contact1Category.tsv
+cp category.tsv contact2Category.tsv
+
+echo -e "id\tname\tcode\taliases\tstatus\temail\tphone\turl\tcontact1\tcontact2" > organizations.tsv
+
+echo
+
+delim=$'\t'
+subdelim='; '
+
+pv organizations.json |jq -rc --arg delim "${delim}" --arg subdelim "${subdelim}" '
+	[
+	"\(.id)" // "",
+	"\(.name)" // "",
+	"\(.code)" // "",
+	"\([.aliases[].value]|join(";"))" // "",
+	"\(.status)" // "",
+	"\([.emails[].value]|join(";"))" // "",
+	"\([.phoneNumbers[].phoneNumber]|join(";"))" // "",
+	"\([.urls[].value]|join(";"))" // "",
+	"\(.contacts[0])" // "",
+	"\(.contacts[1])" // ""
+	] |join($delim)
+	' >> organizations.tsv 
+
+pv interfaces.json |jq -rc --arg delim "${delim}" --arg subdelim "${subdelim}" '
+	[
+	"\(.id)" // "",
+	"\(.name)" // "",
+	"\(.uri)" // "",
+	"\(.deliveryMethod)" // "",
+	"\(.statisticsFormat)" // "",
+	"\(.statisticsNotes)" // "",
+	"\(.type|join(";")|gsub("\\n"; ";")|gsub("\\t"; "     "))" // ""
+	] |join($delim)
+	' >> interfaces.tsv 
+
+
+echo
+echo "Converting UUIDs to human readable values"
+echo
+
+recordtypes=(
+	"interfaces"
+	"organizations"
+)
+
+for recordtype in "${recordtypes[@]}"; do
+	value-mapper "${recordtype}.tsv"
+	sed -i 's/\<null\>//g' "${recordtype}_fixed.tsv"
+	mv "${recordtype}_fixed.tsv" "${recordtype}.tsv"
+done
+echo
+
+sed -i '1,1s#contact1#contact1FirstName\tcontact1LastName\tcontact1Email\tcontact1Phone\tcontact1Addr1\tcontact1Addr2\tcontact1City\tcontact1Region\tcontact1PostalCode\tcontact1Country\tcontact1Category#g' organizations.tsv
+sed -i '1,1s#contact2#contact2FirstName\tcontact2LastName\tcontact2Email\tcontact2Phone\tcontact2Addr1\tcontact2Addr2\tcontact2City\tcontact2Region\tcontact2PostalCode\tcontact2Country\tcontact2Category#g' organizations.tsv
+sed -i 's/\x1f/\t/g' organizations.tsv
+
+value-mapper organizations.tsv
+mv organizations_fixed.tsv organizations.tsv
+
+rm -f category.tsv contact1*.tsv contact2*.tsv vendor.tsv
+
+echo "Organizations have been exported to organizations.tsv"
+echo "Interfaces have been exported to interfaces.tsv"
+echo

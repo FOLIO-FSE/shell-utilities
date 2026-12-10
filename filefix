@@ -226,6 +226,8 @@ wait
 head -1000 ${prefix}aa | awk -F'\t' '{ for(i=1;i<=NF;i++){ if($i ~ /^[[:space:]]+/ || $i ~ /[[:space:]]+$/){ print "detected";exit 1 } } }' |grep -q detected && leading_trail="yes"
 [[ ${leading_trail} == "yes" ]] && logmsg="Leading/trailing spaces detected" && log_msg
 
+[ "$(head -1000 ${prefix}aa | grep -cP '(^|\t)[0-9](\.[0-9]+)?E\+[0-9]+(\t|$)')" -gt 50 ] && logmsg="WARNING: EXCEL CORRUPTION OF BARCODES" && log_msg
+
 if [[ $dosfile -eq 1 ]];then
 	for splitfile in ${splitlist[@]};do 
 		fix_dos ${splitfile} &

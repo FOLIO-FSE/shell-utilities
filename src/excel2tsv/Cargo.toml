@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 calamine = { version = "0.26", features = ["dates"] }
 chrono = "0.4"
-zip = { version = "=2.2.2", default-features = false }
+zip = { version = "=9.0.5", default-features = false }
 
 [profile.release]
 opt-level = 3

@@ -215,7 +215,7 @@ case $rec_type in
 	jq_replace=".holdingsRecords[]"
 	idfield="instanceId"
 	postmode=1
-	batchsize=200
+	batchsize=50
 	resultlimit=10000
 	recsperconn=5
 	endpoint="holdings-storage/holdings/retrieve";;

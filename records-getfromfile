@@ -110,7 +110,7 @@ getbatchpost() {
 	local args=()
 
 	for cql in "$@";do
-		body=$(jq -nc --arg q "${cql}" --argjson l "${batchsize}" '{query: $q, limit: $l}')
+		body=$(jq -nc --arg q "${cql}" --argjson l "${resultlimit:-${batchsize}}" '{query: $q, limit: $l}')
 		if [[ ${#args[@]} -gt 0 ]];then args+=(--next);fi
 		args+=(-s -w '\n' -X POST -H "Accept: ${accept}" -H "Content-Type: application/json" -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" -d "${body}" "${okapi_url}/${endpoint}")
 	done
@@ -206,6 +206,17 @@ case $rec_type in
 	jq_replace=".holdingsRecords[]"
 	postmode=1
 	batchsize=1000
+	recsperconn=5
+	endpoint="holdings-storage/holdings/retrieve";;
+"holdingsByInstance")
+	# Input file contains instance UUIDs; returns all holdings attached to them.
+	# One instance can have several holdings, so the result limit is set well
+	# above the number of ids sent per request to avoid truncating results.
+	jq_replace=".holdingsRecords[]"
+	idfield="instanceId"
+	postmode=1
+	batchsize=200
+	resultlimit=10000
 	recsperconn=5
 	endpoint="holdings-storage/holdings/retrieve";;
 "holdings-srs")

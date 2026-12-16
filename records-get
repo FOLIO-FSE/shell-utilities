@@ -30,7 +30,7 @@ while getopts "m" opt; do
 	esac
 done
 
-shift $((OPTIND - 1))			
+shift $((OPTIND - 1))
 
 rec_type=$1
 search_for=$2
@@ -59,6 +59,8 @@ function fetch_batch() {
 	local t=$2
 	local idOffset
 	local compositeSearch
+	# page number derived from offset; only used by endpoints where PageOrOffset="page"
+	local page=$(( offset / num_retrieved + 1 ))
 
 	if [[ $limitbyid == "yes" ]];then
 		idOffset=$(($num_retrieved * $t))
@@ -269,7 +271,7 @@ case $rec_type in
 	rec_type="jobProfiles"
 	endpoint="data-import-profiles/jobProfiles"
 	;;
-"inhouse") 
+"inhouse")
 	rec_type="checkIns"
 	endpoint="check-in-storage/check-ins"
 	query="query=(itemStatusPriorToCheckIn==Available)";;
@@ -381,7 +383,7 @@ case $rec_type in
 	rec_type="prefixes"
 	endpoint="orders/configuration/prefixes";;
 "orders")
-	endpoint="orders-storage/purchase-orders" 
+	endpoint="orders-storage/purchase-orders"
 	rec_type="purchaseOrders";;
 "organizations")
 	endpoint="organizations-storage/organizations"
@@ -507,7 +509,7 @@ case $rec_type in
 "vouchers")
 	endpoint="voucher/vouchers";;
 *)
-	echo "Record type '${recordtype}' not found. Supported types are accounts, acqmethods, acqunits, actionprofiles, actualcostrecords, addresstypes, agreements, agreements-picklists, agreements-suppl, authorities, authorities-source, authorities-srs, automaticblocks, batch-groups, boundwiths, budgets, callnumbertypes, campuses, categories, circ-loans, circlog, composite-orders, contacts, coursedepartments, courselistings, courses, coursetypes, departments, eholdings-packages, eholdings-titles, entitlements, entitytypes, expenseclasses, feefines, feefineactions, fieldmappingprofiles, fieldprotection, fiscalyears, fixedduedateschedules, fund-expense, fund-groups, funds, fundtypes, groups, holdings, holdingstypes, holdings-srs, identifiertypes, importjobs, importprofiles, inhouse,  interfaces, instance-relationships, instancerelationshiptypes, instances, instanceformats, instancetypes, institutions, itemdamagedstatuses, items, inventory, inventory-items, invoices, invoice-lines, exportjobs, ledgers, libraries, licenses, licenses-picklists, licenses-terms, locations, loanpolicies, loantypes, loan-history, loans, lostitempolicies, manualblocks, mappingprofiles, marcspecs, matchprofiles, mattypes, modelrulesets, mtypes, notes, notices, noticepolicies, orderprefixes, orders, organizations, overduefinepolicies, owners, patronblockconditions, patronblocklimits, permissions, permissionusers, policies, polines, preceedingsucceeding, protectedfields, proxies, receivinghistory, requestpolicies, requestprefs, requests, roles, rulesets, schedulednotices, serials, servicepoints, servicepointsusers, sourcerecords, srs, statcodes, statcodetypes, tags, tasks, templates, transactions, usergroups, users, vouchers."
+	echo "Record type '${rec_type}' not found. Supported types are accounts, acqmethods, acqunits, actionprofiles, actualcostrecords, addresstypes, agreements, agreements-picklists, agreements-suppl, authorities, authorities-source, authorities-srs, automaticblocks, batch-groups, boundwiths, budgets, callnumbertypes, campuses, categories, circ-loans, circlog, composite-orders, contacts, coursedepartments, courselistings, courses, coursetypes, departments, eholdings-packages, eholdings-titles, entitlements, entitytypes, expenseclasses, feefines, feefineactions, fieldmappingprofiles, fieldprotection, fiscalyears, fixedduedateschedules, fund-expense, fund-groups, funds, fundtypes, groups, holdings, holdingstypes, holdings-srs, identifiertypes, importjobs, importprofiles, inhouse,  interfaces, instance-relationships, instancerelationshiptypes, instances, instanceformats, instancetypes, institutions, itemdamagedstatuses, items, inventory, inventory-items, invoices, invoice-lines, exportjobs, ledgers, libraries, licenses, licenses-picklists, licenses-terms, locations, loanpolicies, loantypes, loan-history, loans, lostitempolicies, manualblocks, mappingprofiles, marcspecs, matchprofiles, mattypes, modelrulesets, mtypes, notes, notices, noticepolicies, orderprefixes, orders, organizations, overduefinepolicies, owners, patronblockconditions, patronblocklimits, permissions, permissionusers, policies, polines, preceedingsucceeding, protectedfields, proxies, receivinghistory, requestpolicies, requestprefs, requests, roles, rulesets, schedulednotices, serials, servicepoints, servicepointsusers, sourcerecords, srs, statcodes, statcodetypes, tags, tasks, templates, transactions, usergroups, users, vouchers."
 	exit;;
 esac
 
@@ -515,14 +517,21 @@ rm -f ${rec_type}
 
 
 if [[ $erm == "yes" ]];then
-	num_retrieved="1"
-	query="stats=true"
+	# ERM endpoints (Grails) page with page/perPage, not offset, and need an explicit
+	# sort or paging over parallel requests returns duplicates and misses records.
+	num_retrieved=100
 	limitOrPerPage="perPage"
-	jqexpr="jq -c '.[] | del(.metadata)'"
+	PageOrOffset="page"
+	sortby=""
+	totalRecords="total"
+	# keep a type-specific sort (e.g. licenses) if one was set; otherwise sort by id
+	if [[ $query == "query=cql.allRecords=1" ]];then query="sort=id";fi
+	query="${query}&stats=true"
+	jqexpr="jq -c '.results[] | del(.metadata)'"
 fi
 
 if [[ -z $jqexpr ]];then
-	if [[ ${delete_metadata} == "yes" ]]; then 
+	if [[ ${delete_metadata} == "yes" ]]; then
 			jqexpr="jq -c --arg REC_TYPE "${rec_type}" '.[\$REC_TYPE][] | del(.metadata)'"
 		else
 			jqexpr="jq -c --arg REC_TYPE "${rec_type}" '.[\$REC_TYPE][]'"
@@ -535,7 +544,8 @@ else
 	num_records=$(curl -s -w '\n' -X GET -H "Accept: ${accept}" -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" "${okapi_url}/${endpoint}?${query}&${limitOrPerPage}=${num_retrieved}" |jq -r ".${totalRecords}? // 0")
 fi
 
-for (( offset=0; offset<=$num_records; ));do
+# "offset==0 ||" guarantees one batch even when the total count is unavailable (0)
+for (( offset=0; offset==0 || offset<$num_records; ));do
 	if [[ $SECONDS -gt 500 ]]; then
 		auth 2>/dev/null || authn 2>/dev/null
 		okapi_token=$(cat okapi.token)
@@ -543,7 +553,7 @@ for (( offset=0; offset<=$num_records; ));do
 	fi
 
 	for ((t=0; t<=4; t=$(($t + 1)) )); do
-		if [[ $offset -le $num_records ]];then 
+		if [[ $offset -lt $num_records || $offset -eq 0 ]];then
 			fetch_batch $offset $t &
 			offset=$(($offset + $num_retrieved))
 		fi
@@ -555,11 +565,15 @@ for (( offset=0; offset<=$num_records; ));do
 	echo "${nextbatch}" >> ${filename}
 	rm tmp_${rec_type}.*
 
-	if [[ $offset -ne 0 ]];then printf "%s records retrieved of %s          \r" $offset $num_records;fi
+	if [[ $offset -ne 0 ]];then
+		shown=$(( offset < num_records ? offset : num_records ))
+		printf "%s records retrieved of %s          \r" $shown $num_records
+	fi
 done
+echo
 
 if [[ $num_records == "null" ]] || [[ $num_records -eq 0 ]];then
-	num_records=$(wc -l ${filename})
+	num_records=$(wc -l < ${filename})
 fi
 echo "$num_records records have been exported to \"${filename}\""
 

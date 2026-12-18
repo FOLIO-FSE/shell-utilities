@@ -1,70 +1,333 @@
-#!/usr/bin/bash
-auth 2>/dev/null || authn 2>/dev/null
+#!/usr/bin/env bash
+#
+# duedate-update -- change due dates on open FOLIO loans in bulk
+#
+# Input file (tab-delimited, one record per line):
+#   <item barcode OR item UUID><TAB><new due date, UTC, e.g. 2025-01-31T04:59:00Z>
+#
+# Outputs:
+#   duedate.log         successful updates  (search, item id, loan id, due date, HTTP code)
+#   duedate.errors.log  failed records      (search, reason)
+#
+# Phases:
+#   1. Resolve items in batches via POST /item-storage/items/retrieve
+#   2. Find open loans for checked-out items in batches via /loan-storage/loans
+#   3. POST change-due-date requests, several per curl process so the
+#      connection is reused instead of reopened for every update
 
+INFILE="barcode_duedate.tsv"
+LOGFILE="duedate.log"
+ERRFILE="duedate.errors.log"
 
-tenant=$(cat tenant)
-okapi_url=$(cat okapi.url)
-okapi_token=$(cat okapi.token)
+ITEM_BATCH=1000              # items per /item-storage/items/retrieve call
+LOAN_BATCH=50                # item ids per loan query (GET, so keep the URL short)
+UPDATES_PER_CONNECTION=20    # change-due-date requests sent over one connection
+TOKEN_REFRESH_SECS=500       # re-authenticate after this many seconds
+#LOCAL_TZ="America/New_York"  # library time zone for date-only due dates
+LOCAL_TZ="America/Chicago"  
 
-infile="update"
-logfile="duedate.log"
-dos2unix "${infile}"
-counter=1
+declare -a keys=() duedates=()
+declare -A item_id=() item_status=() lookup_error=()
+declare -A loan_id=() loan_count=() loan_error=()
+total=0
+processed=0
+success_count=0
+error_count=0
 
-rm -f ${logfile}
+workdir=$(mktemp -d) || exit 1
+chmod 700 "$workdir"
+trap 'rm -rf "$workdir"' EXIT
 
-numrecs=$(wc -l ${infile} |cut -d " " -f1)
+# ---------------------------------------------------------------- helpers
 
-while IFS=$'\t' read -r search duedate; do
-	# duedate is UTC date/time, e.g. 2025-01-31T04:59:00Z
-	item_uuid=""
-	item_status=""
-	loan_uuid=""
-	apicall=""
-
-	if [[ ${search} =~ ^[0-9a-f]*-[0-9a-f]*-[0-9a-f]*-[0-9a-f]*-[0-9a-f]*$ ]];then
-		item_uuid=${search}
-	else
-        	apicall=$(curl -s -w '\n' -X GET -D \
-          		-H "Accept: application/json" \
-          		-H "X-Okapi-Tenant: ${tenant}" \
-          		-H "x-okapi-token: ${okapi_token}" \
-          		"${okapi_url}/item-storage/items?query=barcode==${search}")
-
-        	item_uuid=$(echo "${apicall}" |jq -r '.items[0].id')
-        	item_status=$(echo "${apicall}" |jq -r '.items[0].status.name')
-
-	fi
-
-	if [[ ${item_status} == "Checked out" ]];then
-		apicall=$(curl -s -w '\n' -X GET -D \
-		  -H "Accept: application/json" \
-		  -H "X-Okapi-Tenant: ${tenant}" \
-	 	 -H "x-okapi-token: ${okapi_token}" \
-	  	"${okapi_url}/loan-storage/loans?query=itemId=%22${item_uuid}%22")
-
-	
-	        loan_uuid=$(echo "${apicall}" |jq -r '.loans[] |select(.itemStatus == "Checked out") |.id')
-
-IFS='' read -r -d '' data << EndOfJSON
-{
-  "dueDate":"${duedate}"
+authenticate() {
+	auth 2>/dev/null || authn 2>/dev/null
+	tenant=$(<tenant)
+	okapi_url=$(<okapi.url)
+	okapi_token=$(<okapi.token)
+	SECONDS=0
 }
-EndOfJSON
 
-		apicall=$(curl --http1.1 -s -w '\n' -X POST -H "Content-type: application/json" -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" -d "${data}" "${okapi_url}/circulation/loans/${loan_uuid}/change-due-date" |tr -d '\n')
-		echo "${apicall}" >> "${logfile}"
-		
+refresh_token_if_needed() {
+	if (( SECONDS > TOKEN_REFRESH_SECS )); then
+		authenticate
 	fi
+}
 
-	echo "Processing ${search} -- record $counter of $numrecs"
-	counter=$((counter + 1))
+is_uuid() {
+	[[ $1 =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]
+}
 
-	if [[ $SECONDS -gt 500 ]]; then
-		auth 2>/dev/null || authn 2>/dev/null
-		okapi_token=$(cat okapi.token)
-		SECONDS=1
-	fi
-done < ${infile}
+is_valid_date() {
+	[[ $1 =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]+)?)?(Z|[+-][0-9]{2}:?[0-9]{2})$ ]]
+}
 
-echo "Processing completed, results logged to ${logfile}"
+# Escape a value for a double-quoted string in a curl config file
+cfg_escape() {
+	local s=$1
+	s=${s//\\/\\\\}
+	s=${s//\"/\\\"}
+	printf '%s' "$s"
+}
+
+log_error() {
+	# usage: log_error <search> <reason>
+	error_count=$((error_count + 1))
+	printf '%s\t%s\n' "$1" "$2" >> "$ERRFILE"
+}
+
+finish_record() {
+	processed=$((processed + 1))
+	echo "Processing $1 -- record $processed of $total (errors: $error_count)"
+}
+
+# usage: okapi_request METHOD URL [extra curl args...]
+# Prints the response body; returns non-zero unless HTTP status is 2xx.
+okapi_request() {
+	local method=$1 url=$2 out http
+	shift 2
+	out=$(curl -s -w '\n%{http_code}' -X "$method" \
+		-H "Accept: application/json" \
+		-H "X-Okapi-Tenant: ${tenant}" \
+		-H "x-okapi-token: ${okapi_token}" \
+		"$@" "$url") || { echo "curl failed (exit $?)"; return 1; }
+	http=${out##*$'\n'}
+	printf '%s\n' "${out%$'\n'*}"
+	[[ $http == 2* ]]
+}
+
+# ---------------------------------------------------------------- phase 0: input
+
+read_input() {
+	local search duedate
+	while IFS=$'\t' read -r search duedate || [[ -n $search ]]; do
+		search=${search%$'\r'}
+		duedate=${duedate%$'\r'}
+		search=${search//[[:space:]]/}
+		duedate=${duedate//[[:space:]]/}
+		[[ -z $search ]] && continue
+		# Date only (YYYY-MM-DD): make it 23:59 local time, converted to UTC
+		if [[ $duedate =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+			duedate=$(date -u -d "TZ=\"${LOCAL_TZ}\" ${duedate} 23:59:00" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "$duedate")
+		fi
+		keys+=("$search")
+		duedates+=("$duedate")
+	done < "$INFILE"
+	total=${#keys[@]}
+}
+
+# ---------------------------------------------------------------- phase 1: items
+
+# usage: fetch_items <barcode|id> value...
+fetch_items() {
+	local field=$1
+	shift
+	local -a vals=("$@") chunk
+	local n=${#vals[@]} i v resp key id status
+	local body="$workdir/items_query.json"
+
+	for (( i = 0; i < n; i += ITEM_BATCH )); do
+		refresh_token_if_needed
+		chunk=("${vals[@]:i:ITEM_BATCH}")
+		echo "Retrieving items by ${field}: $((i + 1))-$((i + ${#chunk[@]})) of $n"
+
+		# CQL: field==("a" or "b" ...), with CQL special characters escaped
+		printf '%s\n' "${chunk[@]}" | jq -Rn --arg f "$field" --argjson limit "${#chunk[@]}" '
+			[inputs]
+			| map("\"" + gsub("(?<c>[\\\\\"*?^])"; "\\\(.c)") + "\"")
+			| {query: ($f + "==(" + join(" or ") + ")"), limit: $limit, offset: 0}
+		' > "$body"
+
+		if ! resp=$(okapi_request POST "${okapi_url}/item-storage/items/retrieve" \
+				-H "Content-Type: application/json" --data-binary "@${body}"); then
+			resp=$(tr -d '\n' <<< "$resp")
+			for v in "${chunk[@]}"; do
+				lookup_error[${v,,}]="Item lookup failed: ${resp}"
+			done
+			continue
+		fi
+
+		while IFS=$'\t' read -r key id status; do
+			[[ -z $key ]] && continue
+			item_id[${key,,}]=$id
+			item_status[${key,,}]=$status
+		done < <(jq -r --arg f "$field" '.items[] | [.[$f], .id, .status.name] | @tsv' <<< "$resp")
+	done
+}
+
+lookup_items() {
+	local -a barcodes=() uuids=()
+	local -A seen=()
+	local k
+	for k in "${keys[@]}"; do
+		[[ -n ${seen[${k,,}]} ]] && continue
+		seen[${k,,}]=1
+		if is_uuid "$k"; then uuids+=("$k"); else barcodes+=("$k"); fi
+	done
+	(( ${#barcodes[@]} )) && fetch_items barcode "${barcodes[@]}"
+	(( ${#uuids[@]} ))    && fetch_items id "${uuids[@]}"
+}
+
+# ---------------------------------------------------------------- phase 2: loans
+
+lookup_loans() {
+	local -a ids=() chunk
+	local -A seen=()
+	local k id n i query resp iid lid
+
+	for k in "${keys[@]}"; do
+		id=${item_id[${k,,}]}
+		[[ -z $id || ${item_status[${k,,}]} != "Checked out" || -n ${seen[$id]} ]] && continue
+		seen[$id]=1
+		ids+=("$id")
+	done
+
+	n=${#ids[@]}
+	for (( i = 0; i < n; i += LOAN_BATCH )); do
+		refresh_token_if_needed
+		chunk=("${ids[@]:i:LOAN_BATCH}")
+		echo "Retrieving open loans: $((i + 1))-$((i + ${#chunk[@]})) of $n"
+
+		query=$(printf '%s or ' "${chunk[@]}")
+		query="status.name==\"Open\" and itemId==(${query% or })"
+
+		if ! resp=$(okapi_request GET "${okapi_url}/loan-storage/loans" -G \
+				--data-urlencode "query=${query}" \
+				--data-urlencode "limit=$(( ${#chunk[@]} * 2 ))"); then
+			resp=$(tr -d '\n' <<< "$resp")
+			for iid in "${chunk[@]}"; do
+				loan_error[$iid]="Loan lookup failed: ${resp}"
+			done
+			continue
+		fi
+
+		while IFS=$'\t' read -r iid lid; do
+			[[ -z $iid ]] && continue
+			loan_id[$iid]=$lid
+			loan_count[$iid]=$(( ${loan_count[$iid]:-0} + 1 ))
+		done < <(jq -r '.loans[] | [.itemId, .id] | @tsv' <<< "$resp")
+	done
+}
+
+# ---------------------------------------------------------------- phase 3: updates
+
+# usage: send_update_batch <record index>...
+# All requests go through a single curl process so the connection is reused.
+send_update_batch() {
+	local -a idx=("$@")
+	local cfg="$workdir/batch.cfg" codes="$workdir/codes"
+	local j i iid lid data code resp
+
+	refresh_token_if_needed
+	: > "$cfg"
+	for j in "${!idx[@]}"; do
+		i=${idx[j]}
+		iid=${item_id[${keys[i],,}]}
+		lid=${loan_id[$iid]}
+		data=$(jq -cn --arg d "${duedates[i]}" '{dueDate: $d}')
+		rm -f "$workdir/resp_$j"
+		{
+			(( j > 0 )) && echo "next"
+			echo "url = \"$(cfg_escape "${okapi_url}/circulation/loans/${lid}/change-due-date")\""
+			echo 'request = "POST"'
+			echo 'silent'
+			echo 'http1.1'
+			echo 'header = "Content-Type: application/json"'
+			echo 'header = "Accept: application/json, text/plain"'
+			echo "header = \"X-Okapi-Tenant: $(cfg_escape "$tenant")\""
+			echo "header = \"x-okapi-token: $(cfg_escape "$okapi_token")\""
+			echo "data-binary = \"$(cfg_escape "$data")\""
+			echo "output = \"$(cfg_escape "$workdir/resp_$j")\""
+			echo "write-out = \"$j %{http_code}\\n\""
+		} >> "$cfg"
+	done
+	chmod 600 "$cfg"
+
+	curl --config "$cfg" > "$codes" 2>/dev/null
+
+	declare -A http=()
+	while read -r j code; do
+		[[ -n $j ]] && http[$j]=$code
+	done < "$codes"
+
+	for j in "${!idx[@]}"; do
+		i=${idx[j]}
+		iid=${item_id[${keys[i],,}]}
+		lid=${loan_id[$iid]}
+		code=${http[$j]:-000}
+		if [[ $code == 2* ]]; then
+			success_count=$((success_count + 1))
+			printf '%s\t%s\t%s\t%s\t%s\n' "${keys[i]}" "$iid" "$lid" "${duedates[i]}" "$code" >> "$LOGFILE"
+		else
+			resp=""
+			[[ -f $workdir/resp_$j ]] && resp=$(tr -d '\n' < "$workdir/resp_$j")
+			[[ $code == 000 ]] && resp="No response (connection failed) ${resp}"
+			log_error "${keys[i]}" "Due date change failed (HTTP ${code}): ${resp}"
+		fi
+		finish_record "${keys[i]}"
+	done
+}
+
+update_due_dates() {
+	local -a queue=()
+	local i k lk iid status reason
+
+	for i in "${!keys[@]}"; do
+		k=${keys[i]}
+		lk=${k,,}
+		iid=${item_id[$lk]}
+		status=${item_status[$lk]}
+		reason=""
+
+		if [[ -n ${lookup_error[$lk]} ]]; then
+			reason=${lookup_error[$lk]}
+		elif [[ -z $iid ]]; then
+			reason="Item not found"
+		elif [[ $status != "Checked out" ]]; then
+			reason="Item status is '${status}', not 'Checked out'"
+		elif [[ -n ${loan_error[$iid]} ]]; then
+			reason=${loan_error[$iid]}
+		elif (( ${loan_count[$iid]:-0} == 0 )); then
+			reason="No open loan found for item ${iid}"
+		elif (( ${loan_count[$iid]} > 1 )); then
+			reason="Multiple open loans found for item ${iid}"
+		elif ! is_valid_date "${duedates[i]}"; then
+			reason="Invalid due date '${duedates[i]}'"
+		fi
+
+		if [[ -n $reason ]]; then
+			log_error "$k" "$reason"
+			finish_record "$k"
+			continue
+		fi
+
+		queue+=("$i")
+		if (( ${#queue[@]} >= UPDATES_PER_CONNECTION )); then
+			send_update_batch "${queue[@]}"
+			queue=()
+		fi
+	done
+
+	(( ${#queue[@]} )) && send_update_batch "${queue[@]}"
+}
+
+# ---------------------------------------------------------------- main
+
+main() {
+	[[ -f $INFILE ]] || { echo "Input file '${INFILE}' not found" >&2; exit 1; }
+	rm -f "$LOGFILE" "$ERRFILE"
+
+	authenticate
+	read_input
+	echo "Read ${total} records from ${INFILE}"
+
+	lookup_items
+	lookup_loans
+	update_due_dates
+
+	echo "Processing completed: ${success_count} updated, ${error_count} errors"
+	echo "Results logged to ${LOGFILE}"
+	(( error_count )) && echo "Errors logged to ${ERRFILE}"
+}
+
+main "$@"

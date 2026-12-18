@@ -1,49 +1,208 @@
 #!/usr/bin/bash
+#
+# Waive fines/fees on FOLIO accounts.
+#
+# Default mode : reads waive.tsv, tab-delimited: account_id <TAB> amount
+# -a mode      : reads "uuids", one account UUID per line; the amount waived
+#                is the account's current .remaining balance (fetched via GET)
+#
+# Usage: fines-waive [-a] [-m comment] [-p paymentMethod] [-s servicePoint] [-u userName]
+#   -a  input is a single-column file named "uuids" of account UUIDs
+#   -m  text for .comments            (default: "STAFF : Automatic waive")
+#   -p  text for .paymentMethod       (default: "Library/system error")
+#   -s  service point code or name; looked up in /service-points to get the UUID
+#                                     (default: 22b564d4-5cb0-4d5a-9358-f7e25e3d8fad)
+#   -u  text for .userName            (default: "EBSCOAdmin")
+#   -h  show this help
+
 auth 2>/dev/null || authn 2>/dev/null
-#0cf-e4aa278110b7 expects fine amounts in column 1, patron uuid in column 2
+
+usage() { sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# ---- defaults (previous hardcoded values) ----
+account_mode=false
+infile="waive.tsv"
+logfile="waive.log"
+comments="STAFF : Automatic waive"
+payment_method="System error correction"
+service_point_id="1bfa36da-fc7a-4f29-9ca4-ad45ac78bf53"
+service_point_arg=""
+user_name="EBSCOAdmin"
+batch_size=20          # POSTs sent over one kept-open connection
+reauth_interval=500    # seconds between token refreshes
+
+while getopts ":am:p:s:u:h" opt; do
+	case $opt in
+		a) account_mode=true; infile="uuids" ;;
+		m) comments="$OPTARG" ;;
+		p) payment_method="$OPTARG" ;;
+		s) service_point_arg="$OPTARG" ;;
+		u) user_name="$OPTARG" ;;
+		h) usage; exit 0 ;;
+		:) echo "Option -$OPTARG requires an argument" >&2; usage >&2; exit 1 ;;
+		\?) echo "Unknown option -$OPTARG" >&2; usage >&2; exit 1 ;;
+	esac
+done
+shift $((OPTIND - 1))
+
+command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }
+[[ -f "$infile" ]] || { echo "Input file '$infile' not found" >&2; exit 1; }
 
 tenant=$(cat tenant)
 okapi_url=$(cat okapi.url)
 okapi_token=$(cat okapi.token)
-infile="waive.tsv"
-logile="waive.log"
 
-SECONDS=1
-TIMEROFFSET=0
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
 
+# ---- resolve service point code/name to UUID ----
+if [[ -n "$service_point_arg" ]]; then
+	sp_json=$(curl --http1.1 -s -G \
+		-H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" \
+		--data-urlencode "query=(code==\"${service_point_arg}\" or name==\"${service_point_arg}\")" \
+		--data-urlencode "limit=10" \
+		"${okapi_url}/service-points")
+	sp_count=$(jq -r '.servicepoints | length' <<< "$sp_json" 2>/dev/null)
+	if [[ "$sp_count" != "1" ]]; then
+		echo "Service point '${service_point_arg}' matched ${sp_count:-0} records (need exactly 1)." >&2
+		jq -r '.servicepoints[]? | "  \(.id)  code=\(.code)  name=\(.name)"' <<< "$sp_json" 2>/dev/null >&2
+		exit 1
+	fi
+	service_point_id=$(jq -r '.servicepoints[0].id' <<< "$sp_json")
+	echo "Service point '${service_point_arg}' -> ${service_point_id}"
+fi
 
-while IFS=$'\t' read -r account_id amount; do
+numrecs=$(grep -c '[^[:space:]]' "$infile")
+counter=0
+successes=0
+errors=0
+last_auth=$SECONDS
+start=$SECONDS
 
-	if [[ $SECONDS -gt 500 ]]; then
-		TIMEROFFSET=$(($TIMEROFFSET + 1))
+refresh_token_if_needed() {
+	if (( SECONDS - last_auth > reauth_interval )); then
 		auth 2>/dev/null || authn 2>/dev/null
 		okapi_token=$(cat okapi.token)
-		SECONDS=1
+		last_auth=$SECONDS
+	fi
+}
+
+show_progress() {
+	local elapsed=$(( SECONDS - start )) msg
+	(( elapsed < 1 )) && elapsed=1
+	if   (( elapsed > 3600 )); then msg="$(( elapsed / 3600 ))h $(( elapsed % 3600 / 60 ))m"
+	elif (( elapsed > 60 ));   then msg="$(( elapsed / 60 ))m $(( elapsed % 60 ))s"
+	else msg="${elapsed}s"; fi
+	echo -en "\rProcessed ${counter} of ${numrecs} | success: ${successes} | errors: ${errors} | ${msg} | $(( counter / elapsed )) recs/sec   "
+}
+
+log_result() {  # account_id status body_file_or_message
+	local body
+	if [[ -f "$3" ]]; then body=$(tr '\n' ' ' < "$3"); else body="$3"; fi
+	printf '%s\t%s\t%s\n' "$1" "$2" "$body" >> "$logfile"
+}
+
+# common per-request curl options (must be repeated after each --next)
+common_opts() {
+	printf '%s\0' --http1.1 -s -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}"
+}
+
+batch_ids=()
+batch_amounts=()
+
+process_batch() {
+	local n=${#batch_ids[@]} i code
+	(( n == 0 )) && return
+	refresh_token_if_needed
+
+	local -a opts
+	mapfile -d '' -t opts < <(common_opts)
+
+	# -a mode: fetch each account's remaining balance (one connection)
+	if $account_mode; then
+		local -a get_args=() get_codes
+		for (( i = 0; i < n; i++ )); do
+			(( i > 0 )) && get_args+=(--next)
+			get_args+=("${opts[@]}" -o "$tmpdir/get_$i" -w '%{http_code}\n' "${okapi_url}/accounts/${batch_ids[i]}")
+		done
+		mapfile -t get_codes < <(curl "${get_args[@]}")
+		for (( i = 0; i < n; i++ )); do
+			code=${get_codes[i]:-000}
+			if [[ "$code" == "200" ]]; then
+				batch_amounts[i]=$(jq -r 'if (.remaining // 0) > 0 then .remaining | tostring else empty end' "$tmpdir/get_$i" 2>/dev/null)
+				[[ -z "${batch_amounts[i]}" ]] && batch_amounts[i]="" && echo "no remaining balance" > "$tmpdir/get_$i"
+			else
+				batch_amounts[i]=""
+			fi
+			if [[ -z "${batch_amounts[i]}" ]]; then
+				log_result "${batch_ids[i]}" "GET ${code}" "$tmpdir/get_$i"
+				(( errors++ )); (( counter++ ))
+			fi
+		done
 	fi
 
-	TIMER=$(($TIMEROFFSET * 500 + $SECONDS))
-	TIME=$TIMER;msg="$TIMER seconds"
-	if [[ $TIMER -gt 60 ]];then TIME=$(($TIMER/60));msg="$TIME minutes";fi
-	if [[ $TIMER -gt 3600 ]];then TIME=$(($TIMER/3600));msg="$TIME hours";fi
-	echo -en "Processing record $counter of $numrecs in $msg in $(($counter/$TIMER)) recs/sec\r"
+	# POST waives (one kept-open connection for the whole batch)
+	local -a post_args=() post_idx=() post_codes
+	local fine
+	for (( i = 0; i < n; i++ )); do
+		[[ -z "${batch_amounts[i]}" ]] && continue
+		fine=$(jq -nc \
+			--arg amount "${batch_amounts[i]}" \
+			--arg pm "$payment_method" \
+			--arg comments "$comments" \
+			--arg sp "$service_point_id" \
+			--arg user "$user_name" \
+			'{amount: $amount, paymentMethod: $pm, notifyPatron: false, comments: $comments, servicePointId: $sp, userName: $user}')
+		(( ${#post_idx[@]} > 0 )) && post_args+=(--next)
+		post_args+=("${opts[@]}" -X POST -H "Content-type: application/json" -d "$fine" \
+			-o "$tmpdir/post_$i" -w '%{http_code}\n' "${okapi_url}/accounts/${batch_ids[i]}/waive")
+		post_idx+=("$i")
+	done
 
-IFS='' read -r -d '' fine << EndOfJSON
-{
-  "amount": "${amount}",
-  "paymentMethod": "Library/system error",
-  "notifyPatron":false,
-  "comments":"STAFF : Automatic wave",
-  "servicePointId":"22b564d4-5cb0-4d5a-9358-f7e25e3d8fad",
-  "userName":"admin, admin"
+	if (( ${#post_idx[@]} > 0 )); then
+		mapfile -t post_codes < <(curl "${post_args[@]}")
+		local k
+		for (( k = 0; k < ${#post_idx[@]}; k++ )); do
+			i=${post_idx[k]}
+			code=${post_codes[k]:-000}
+			[[ -f "$tmpdir/post_$i" ]] || echo "no response (curl error)" > "$tmpdir/post_$i"
+			log_result "${batch_ids[i]}" "$code" "$tmpdir/post_$i"
+			if [[ "$code" == 2* ]]; then (( successes++ )); else (( errors++ )); fi
+			(( counter++ ))
+		done
+	fi
+
+	rm -f "$tmpdir"/get_* "$tmpdir"/post_*
+	batch_ids=()
+	batch_amounts=()
+	show_progress
 }
-EndOfJSON
 
+show_progress
+if $account_mode; then
+	while IFS= read -r account_id || [[ -n "$account_id" ]]; do
+		account_id=$(tr -d '[:space:]' <<< "$account_id")
+		[[ -z "$account_id" ]] && continue
+		batch_ids+=("$account_id")
+		batch_amounts+=("")
+		(( ${#batch_ids[@]} >= batch_size )) && process_batch
+	done < "$infile"
+else
+	while IFS=$'\t' read -r account_id amount || [[ -n "$account_id" ]]; do
+		account_id=$(tr -d '[:space:]' <<< "$account_id")
+		amount=$(tr -d '[:space:]' <<< "$amount")
+		[[ -z "$account_id" ]] && continue
+		if [[ -z "$amount" ]]; then
+			log_result "$account_id" "SKIP" "no amount in input"
+			(( errors++ )); (( counter++ ))
+			continue
+		fi
+		batch_ids+=("$account_id")
+		batch_amounts+=("$amount")
+		(( ${#batch_ids[@]} >= batch_size )) && process_batch
+	done < "$infile"
+fi
+process_batch
 
-	apicall=$(curl --http1.1 -s -w '\n' -X POST -H "Content-type: application/json" -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" -d "${fine}" "${okapi_url}/accounts/${account_id}/waive")
-
-	echo -e "${apicall//$'\n'/ }" >> ${logfile}
-
-
-done < ${infile}
-
-echo "$numrecs records have been exported to ${outfile}"
+echo
+echo "Done: ${counter} of ${numrecs} records processed, ${successes} succeeded, ${errors} failed. Details in ${logfile}"

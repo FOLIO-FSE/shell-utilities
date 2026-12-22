@@ -19,7 +19,7 @@
 #                   messages -> filefix_NAME.log
 #
 # Layout of this file:
-#   settings and helpers  messages, spinner, cleanup
+#   settings and helpers  messages, timing, cleanup
 #   steps                 detect_encoding, fix_file (the order above)
 #   main                  options, requirements, the loop over input files
 #   EMBEDDED PROGRAMS     the awk programs and header maps, at the end of the file.
@@ -34,6 +34,8 @@
 #   FILEFIX_YEAR_PIVOT  two-digit years below this are 20xx, the rest 19xx
 #                       (default: this year + 10, so 36 in 2026)
 #   FILEFIX_JOBS        number of chunks processed in parallel (default: number of CPUs)
+#   FILEFIX_AWK         awk to use (default: mawk if installed, else gawk, else awk)
+#   FILEFIX_TIMING      set to 1 to log how long each step takes
 #
 # Requirements: bash 4.3+, GNU coreutils (split -n), file, iconv, awk (gawk or mawk).
 # pv is used for a progress bar if it is installed. .xlsx files need excel2tsv.
@@ -41,15 +43,16 @@
 shopt -s nullglob
 
 libdir=""          # set by install_programs: where the embedded programs are written
-AWK=$(command -v gawk || command -v awk)
+# mawk is usually several times faster than gawk for this; all the programs work in both
+AWK=${FILEFIX_AWK:-$(command -v mawk || command -v gawk || command -v awk)}
 
 quiet="no"
 header_type=""
+encoding_override=""  # -e: skip detection and use this encoding
 header_map_file=""    # set when -h names a .map file instead of a built-in type
 date_order=""
 logpath="."
 specified_outfile=""
-spinner_pid=""
 work=""
 
 usage() {
@@ -60,6 +63,7 @@ usage() {
 	Usage: filefix [options] file [file...]      (wildcards OK)
 	Options:
 	-h [$(header_types)|file.map] (provide normalized headers)
+	-e encoding of the input, e.g. gbk, big5, shift_jis, euc-kr (default: detected)
 	-d [us|uk] month/day order for dates that could be either (default: detected per field)
 	-n no messages (suppress interactive output)
 	-o output file name (one input file only)
@@ -90,28 +94,20 @@ log_lines() {
 	while IFS= read -r line; do log_msg "$line"; done
 }
 
+# FILEFIX_TIMING=1: log how long each step took (for tuning)
+mark_time() {
+	[[ -n $FILEFIX_TIMING ]] || return
+	local now=$EPOCHREALTIME
+	[[ -n $1 ]] && log_msg "$(printf 'timing: %-22s %6.1fs' "$1" "$(echo "$now - $last_mark" | bc)")"
+	last_mark=$now
+}
+
 die() {
 	echo "filefix: $*" >&2
 	exit 1
 }
 
-start_spinner() {
-	[[ $quiet == "no" ]] || return
-	echo -n "$1"
-	while true; do echo -n "."; sleep 1; done &
-	spinner_pid=$!
-}
-
-stop_spinner() {
-	[[ -n $spinner_pid ]] || return
-	kill "$spinner_pid" 2>/dev/null
-	wait "$spinner_pid" 2>/dev/null
-	spinner_pid=""
-	echo
-}
-
 cleanup() {
-	stop_spinner
 	local running
 	running=$(jobs -p)
 	[[ -n $running ]] && kill $running 2>/dev/null    # chunk jobs still going after Ctrl-C
@@ -129,21 +125,40 @@ detect_encoding() {
 		utf-16be)              echo "UTF-16BE" ;;
 		# "file" says iso-8859-1 for most Windows files. Windows-1252 is the same apart
 		# from 0x80-0x9F, where it has the curly quotes, dashes and the double dagger.
-		iso-8859-1|latin1)     echo "WINDOWS-1252" ;;
-		iso-8859-15)           echo "ISO-8859-15" ;;
-		big5)                  echo "BIG5" ;;
+		big5)                  echo "CP950" ;;
 		gb2312|gbk|gb18030)    echo "GB18030" ;;
-		unknown-8bit)
-			# Not valid UTF-8 throughout. If it has UTF-8 sequences it is UTF-8 with a few
-			# bad bytes (dropped); otherwise it is Windows-1252 with characters in 0x80-0x9F.
-			if LC_ALL=C grep -qa $'[\xc2-\xf4][\x80-\xbf]' -- "$1"; then
-				echo "UTF-8"
-			else
-				echo "WINDOWS-1252"
-			fi
-			;;
+		# "file" calls GBK, Big5 and EUC-KR "iso-8859-1", Shift_JIS "unknown-8bit", and
+		# Windows-1252 either of those, so these are worked out from the bytes.
+		iso-8859*|latin1|unknown-8bit)  guess_encoding "$1" ;;
 		*)                     echo "UTF-8" ;;
 	esac
+}
+
+# For 8-bit files: decode a sample with each candidate and keep the one whose result
+# looks most like real text (score_encoding.awk explains the scoring). A candidate that
+# can't decode the sample at all is skipped. Ties go to the earlier candidate.
+#   WINDOWS-1252 / ISO-8859-1   Western European
+#   GB18030 (includes GBK, GB2312)  Simplified Chinese
+#   CP950 (Big5)                Traditional Chinese
+#   CP932 (Shift_JIS), EUC-JP   Japanese
+#   CP949 (EUC-KR)              Korean
+guess_encoding() {
+	local candidate score best="" best_score=""
+	head -n 5000 -- "$1" > "$work/encoding_sample"
+	if iconv -f UTF-8 -t UTF-8 < "$work/encoding_sample" > /dev/null 2>&1; then
+		echo "UTF-8"      # the sample is valid UTF-8; any bad bytes later are dropped
+		return
+	fi
+	for candidate in WINDOWS-1252 ISO-8859-1 GB18030 CP950 CP932 EUC-JP CP949; do
+		iconv -f "$candidate" -t UTF-8 < "$work/encoding_sample" > "$work/encoding_try" 2>/dev/null || continue
+		score=$(LC_ALL=C "$AWK" -f "$libdir/score_encoding.awk" "$work/encoding_try")
+		if [[ -z $best_score ]] || (( score > best_score )); then
+			best=$candidate
+			best_score=$score
+		fi
+	done
+	rm -f "$work/encoding_sample" "$work/encoding_try"
+	echo "${best:-WINDOWS-1252}"
 }
 
 # number:name for each field, in columns if "column" is installed
@@ -154,13 +169,15 @@ list_fields() {
 
 fix_file() {
 	local infile="$1" finalfile="$2" errorfile="$3"
-	local src encoding dosfile=0 skipped delim map numfields labeled
+	local src encoding dosfile=0 header
+	local -a decode convert skipped delim map numfields labeled
 	local datecols others orders chunk good bad
 	local -a pids=()
 
 	rm -rf "${work:?}"/*          # leaves .lib (the installed programs) in place
 
 	log_msg "################ Processing ${infile} #####################"
+	mark_time
 
 	# 1. Excel
 	src="$infile"
@@ -182,21 +199,30 @@ fix_file() {
 		return 1
 	fi
 
+	mark_time "excel"
 	# 2. encoding
 	say "Correcting encoding"
-	encoding=$(detect_encoding "$src")
-	[[ $encoding != "UTF-8" ]] && log_msg "Converting from ${encoding} to UTF-8"
-	$reader "$src" | iconv -f "$encoding" -t UTF-8 -c | tr -d '\000' > "$work/utf8"
-	[[ -f $work/sheet.tsv ]] && rm -f "$work/sheet.tsv" "$work/sheet.xlsx"
+	if [[ -n $encoding_override ]]; then
+		encoding=$encoding_override
+	else
+		encoding=$(detect_encoding "$src")
+	fi
+	[[ $encoding != "UTF-8" ]] && log_msg "Converting from ${encoding} to UTF-8 (use -e to choose a different encoding)"
+	decode=(iconv -f "$encoding" -t UTF-8 -c)
+	if [[ $encoding == "UTF-8" ]] && ! LC_ALL=C grep -qa $'[\x80-\xff]' -- "$src"; then
+		decode=(cat)                     # plain ASCII: nothing to convert
+	fi
 
-	# 3. one record per line
-	head -n 1 "$work/utf8" | grep -q $'\r' && dosfile=1
-	LC_ALL=C "$AWK" -v DOS="$dosfile" -v REPORT="$work/skipped" \
-		-f "$libdir/normalize_lines.awk" "$work/utf8" > "$work/lines"
-	rm -f "$work/utf8"
+	# 3. one record per line (steps 2 and 3 run as one pipeline, without a copy in between)
+	head -c 65536 -- "$src" | "${decode[@]}" 2>/dev/null | head -n 1 | grep -q $'\r' && dosfile=1
+	$reader "$src" | "${decode[@]}" | tr -d '\000' |
+		LC_ALL=C "$AWK" -v DOS="$dosfile" -v REPORT="$work/skipped" \
+			-f "$libdir/normalize_lines.awk" > "$work/lines"
+	[[ -f $work/sheet.tsv ]] && rm -f "$work/sheet.tsv" "$work/sheet.xlsx"
 	skipped=$(<"$work/skipped")
 	(( skipped > 0 )) && log_msg "First line contains only whitespace, deleted ${skipped} leading blank lines"
 
+	mark_time "encoding + one record per line"
 	# 4. delimiter
 	delim=$(head -n 20 "$work/lines" | LC_ALL=C "$AWK" -f "$libdir/detect_delimiter.awk")
 	if [[ -z $delim ]]; then
@@ -207,21 +233,33 @@ Please supply a different file or correct the first line.
 	fi
 	log_msg "Delimiter: ${delim}"
 
+	mark_time "delimiter"
 	# 5. to tab-delimited
 	say "Normalizing format"
 	case $delim in
-		tab)       mv "$work/lines" "$work/tsv" ;;
-		comma)     LC_ALL=C "$AWK" -f "$libdir/csv_to_tsv.awk" < "$work/lines" > "$work/tsv" ;;
-		pipe)      tr '|' '\t' < "$work/lines" > "$work/tsv" ;;
-		semicolon) tr ';' '\t' < "$work/lines" > "$work/tsv" ;;
-		caret)     tr '^' '\t' < "$work/lines" > "$work/tsv" ;;
+		tab)       ;;
+		comma)     convert=(env LC_ALL=C "$AWK" -v PROGRESS="$show_progress" -f "$libdir/csv_to_tsv.awk") ;;
+		pipe)      convert=(tr '|' '\t') ;;
+		semicolon) convert=(tr ';' '\t') ;;
+		caret)     convert=(tr '^' '\t') ;;
 	esac
-	rm -f "$work/lines"
 
-	# 6. header
-	head -n 1 "$work/tsv" > "$work/header_raw"
-	tail -n +2 "$work/tsv" > "$work/body"
+	# (written to a file: mawk is much slower writing into a pipe)
+	if [[ $delim == "tab" ]]; then
+		mv "$work/lines" "$work/tsv"
+	else
+		"${convert[@]}" < "$work/lines" > "$work/tsv"
+		rm -f "$work/lines"
+	fi
+
+	# 6. header: the first line goes to header_raw, the rest to body
+	{
+		IFS= read -r header
+		printf '%s\n' "$header" > "$work/header_raw"
+		cat > "$work/body"
+	} < "$work/tsv"
 	rm -f "$work/tsv"
+	mark_time "to tab-delimited + header"
 
 	map=""
 	if [[ -n $header_type ]]; then
@@ -256,17 +294,19 @@ WARNING: DISPARITY BETWEEN NUMBER OF FIELDS AND NUMBER OF LABELS USUALLY INDICAT
 			if (n ~ /date/ && n !~ /year|month|day|note/) printf "%s%d", (found++ ? " " : ""), i
 		}
 		exit }' "$work/header")
-	others=$("$AWK" -F'\t' '{
+	others=$(LC_ALL=C "$AWK" -F'\t' '{
 		for (i = 1; i <= NF; i++) {
 			n = tolower($i)
-			if (n !~ /date/ && n ~ /fecha|nacimiento|^dob$|birth|expir/) printf "%s%s", (found++ ? ", " : ""), $i
+			if (n !~ /date/ && n ~ /fecha|nacimiento|^dob$|birth|expir|日期|日付|年月日|날짜|일자/) printf "%s%s", (found++ ? ", " : ""), $i
 		}
 		exit }' "$work/header")
 
+	mark_time "date field names"
 	# 8a. split the body into chunks (no counting needed: split by size, on line boundaries)
 	split -n "l/${jobs}" "$work/body" "$work/chunk_"
 	rm -f "$work/body"
 
+	mark_time "split"
 	# 7 (continued). decide the date order from a sample of every chunk
 	orders=""
 	if [[ -n $datecols ]]; then
@@ -281,19 +321,21 @@ WARNING: DISPARITY BETWEEN NUMBER OF FIELDS AND NUMBER OF LABELS USUALLY INDICAT
 	fi
 	[[ -n $others ]] && log_msg "These fields may hold dates but are not converted (their names don't contain \"date\"): ${others}"
 
+	mark_time "date detection"
 	# 8b. clean the chunks in parallel
-	start_spinner "Analyzing ${infile}. Please be patient"
+	say "Analyzing ${infile}"
 	for chunk in "$work"/chunk_??; do
 		: > "${chunk}.out"
 		LC_ALL=C "$AWK" -v NUMFIELDS="$numfields" -v DATECOLS="$datecols" -v ORDERS="$orders" \
 			-v DEFAULT_ORDER="${date_order:-mdy}" -v PIVOT="$year_pivot" \
 			-v OUT="${chunk}.out" -v BAD="${chunk}.bad" -v STATS="${chunk}.stats" \
+			-v PROGRESS="$([[ $chunk == "$work/chunk_aa" ]] && echo "$show_progress")" -v JOBS="$jobs" \
 			-f "$libdir/dates.awk" -f "$libdir/fix_records.awk" "$chunk" &
 		pids+=("$!")
 	done
 	wait "${pids[@]}"
-	stop_spinner
 
+	mark_time "clean chunks"
 	# 9. output
 	cat "$work/header" "$work"/chunk_??.out > "$finalfile"
 
@@ -308,8 +350,10 @@ WARNING: DISPARITY BETWEEN NUMBER OF FIELDS AND NUMBER OF LABELS USUALLY INDICAT
 
 	good=$("$AWK" -F'\t' '$1 == "good" { print $2 }' "$work/stats")
 	bad=$("$AWK" -F'\t' '$1 == "bad" { print $2 }' "$work/stats")
+	[[ -n $show_progress ]] && printf '\r  Records processed: %-20s\n' "$(( ${good:-0} + ${bad:-0} ))" >&2
 	log_msg "${good:-0} records have been output to ${finalfile}"
 	[[ -f $errorfile ]] && log_msg "${bad:-0} bad records were output to ${errorfile}"
+	mark_time "output"
 	return 0
 }
 
@@ -335,7 +379,7 @@ main() {
 
 	# ---------- options ----------
 
-	while getopts "h:d:no:p:" opt; do
+	while getopts "h:d:e:no:p:" opt; do
 		case $opt in
 			h)
 				if [[ -n ${HEADER_MAPS[${OPTARG,,}]+set} ]]; then
@@ -355,7 +399,11 @@ main() {
 					*) die "-d must be us or uk" ;;
 				esac
 				;;
-			n) quiet="yes" ;;
+			e)
+			encoding_override="${OPTARG^^}"
+			iconv -f "$encoding_override" -t UTF-8 < /dev/null > /dev/null 2>&1 || die "iconv doesn't know the encoding ${OPTARG}"
+			;;
+		n) quiet="yes" ;;
 			o) specified_outfile="$OPTARG" ;;
 			p) logpath="${OPTARG%/}" ;;
 			*) usage >&2; exit 1 ;;
@@ -390,6 +438,9 @@ main() {
 	done
 	[[ -n $AWK ]] || { echo "Package awk not installed." >&2; missing=1; }
 	[[ $missing -eq 1 ]] && exit 1
+
+	show_progress=""                   # "1": the awk steps show a running record count
+	[[ $quiet == "no" && -t 2 ]] && show_progress=1
 
 	reader="cat"
 	[[ $quiet == "no" ]] && command -v pv >/dev/null 2>&1 && reader="pv"
@@ -629,7 +680,7 @@ program csv_to_tsv.awk <<'END_OF_PROGRAM'
 # csv_to_tsv.awk -- comma-delimited text to tab-delimited text, one record per line.
 #
 # Lines without a double quote are split on commas directly (most lines, and fast).
-# Lines where every field is quoted ("a","b, c","d") and nothing else needs care are
+# Lines where every field is quoted ("a","b, c","","d") and nothing else needs care are
 # handled in one step too. Any other line with quotes is parsed field by field:
 #   "quoted, text"      -> quoted, text      ("" inside quotes is one ")
 #   "a "stray" quote    -> text after the closing quote is kept, up to the next comma
@@ -660,7 +711,12 @@ BEGIN {
 			parse_csv(first)
 		}
 		print CSV_OUT
+		if (PROGRESS && ++records % 2000 == 0) {
+			printf "\r  Converting to tab-delimited: %d records", records > "/dev/stderr"
+			fflush("/dev/stderr")
+		}
 	}
+	if (PROGRESS) printf "\r  Converting to tab-delimited: %d records\n", records > "/dev/stderr"
 }
 
 # next physical line into LINE (lines pushed back are read first); 0 at end of input
@@ -681,12 +737,15 @@ function parse_csv(s,    out, f, sep) {
 		return 1
 	}
 
-	# every field quoted, with nothing tricky inside: "a","b, c","d"
-	if (s ~ /^".*"$/ && index(s, "\"\"") == 0) {
+	# every field quoted, with nothing tricky inside: "a","b, c","","d"
+	# Swap each "," for a tab; if no quote is left over, that was the whole job.
+	if (s ~ /^".*"$/) {
 		out = substr(s, 2, length(s) - 2)
-		if (index(out, "\t")) gsub(/\t/, " ", out)
 		gsub(/","/, "\t", out)
-		if (index(out, "\"") == 0) { CSV_OUT = out; return 1 }
+		if (index(out, "\"") == 0) {
+			# a tab here came from a "," boundary -- unless the data had tabs of its own
+			if (index(s, "\t") == 0) { CSV_OUT = out; return 1 }
+		}
 	}
 
 	out = ""; sep = ""
@@ -752,11 +811,15 @@ BEGIN {
 NR == 1 {
 	for (i = 1; i <= NF; i++) {
 		name = $i
+		# no-break space, byte-order mark, ideographic space, curly quotes (UTF-8 bytes)
+		gsub("\302\240|\357\273\277|\343\200\200|\342\200[\230\231\234\235]", "", name)
+		# keep letters, digits, a little punctuation, and non-ASCII characters (\200-\377),
+		# so names like 借出日期 survive
 		if (MAP != "") {
-			gsub(/[^0-9A-Za-z_#().-]/, "", name)
+			gsub(/[^0-9A-Za-z_#().\200-\377-]/, "", name)
 		} else {
 			# no map: keep "=" so that Excel-style  =something  junk can be cut off
-			gsub(/[^0-9A-Za-z_#=().-]/, "", name)
+			gsub(/[^0-9A-Za-z_#=().\200-\377-]/, "", name)
 			sub(/=.*/, "", name)
 		}
 		original[i] = name
@@ -817,6 +880,7 @@ program dates.awk <<'END_OF_PROGRAM'
 #              (a two-digit first part counts as a year only if it is over 31)
 #   "named"    month written as a word                          Jan 5, 2024  5-Jan-24  2024-Jan-05
 #                                                               Fri, Jan 5 2024  January 5th 2024
+#              also 2024年1月5日 and 2024년 1월 5일 (read as year first)
 #   "short"    two short numbers, then the year                 01/05/2024  1-5-24  05.01.2024
 #              The month/day order is unknown: D["a"] and D["b"] hold the first two numbers,
 #              and resolve_short() decides which is the month.
@@ -832,6 +896,14 @@ function date_shape(value, D,    v, n, p, i, m, mpos) {
 	split("", D)
 	v = value
 	if (v ~ /^[ "']|[ "']$/) gsub(/^[ "']+|[ "']+$/, "", v)
+
+	# Chinese/Japanese 2024年1月5日 and Korean 2024년 1월 5일 (UTF-8 bytes for 年 月 日 년 월 일)
+	if (v ~ /[\344-\355]/) {
+		gsub("\345\271\264|\346\234\210|\353\205\204|\354\233\224", "-", v)
+		sub("(\346\227\245|\354\235\274)$", "", v)
+		sub("(\346\227\245|\354\235\274) ", " ", v)
+		gsub(/- +/, "-", v)
+	}
 
 	# time of day
 	if (index(v, ":")) sub(/[ T]+[0-9][0-9]?:[0-9][0-9](:[0-9][0-9]([.,][0-9]+)?)?( ?[AaPp]\.?[Mm]\.?)?( ?(Z|UTC|GMT|[+-][0-9][0-9]:?[0-9][0-9]))?$/, "", v)
@@ -1033,6 +1105,7 @@ program fix_records.awk <<'END_OF_PROGRAM'
 #                     be read as a date is blanked, and counted.
 #
 # Totals go to STATS as "name<TAB>count" lines; the main script adds up all the chunks.
+# With -v PROGRESS=1 -v JOBS=n it shows a running estimate of records processed.
 
 BEGIN {
 	FS = OFS = "\t"
@@ -1044,6 +1117,10 @@ BEGIN {
 	CONTROLS      = "\033|\007|\001|\r"                    # escape, bell, start of heading, stray CR
 	SUBFIELD_MARK = "\342\200\241|\302\207"                # double dagger used for MARC subfields
 
+	# a field that starts or ends with a space or quote; null, N/A, () as a whole field;
+	# E+ (possible Excel scientific notation). Lines without any of these skip clean_field.
+	NEEDS_CLEANING = "(^|\t)[ \"']|[ \"'](\t|$)|(^|\t)\\(?([Nn][Uu][Ll][Ll]|[Nn]/[Aa])\\)?(\t|$)|(^|\t)\\(\\)(\t|$)|[Ee]\\+"
+
 	ndates = split(DATECOLS, datecol, " ")
 	n = split(ORDERS, pairs, " ")
 	for (i = 1; i <= n; i++) { split(pairs[i], kv, ":"); order[kv[1]] = kv[2] }
@@ -1051,6 +1128,13 @@ BEGIN {
 }
 
 $0 ~ /^[ \r]*$/ { stat["blank_lines"]++; next }
+
+PROGRESS && NR % 2000 == 0 {
+	# only the first chunk reports; the chunks are the same size, so its count x JOBS
+	# estimates the total
+	printf "\r  Records processed: ~%d", NR * JOBS > "/dev/stderr"
+	fflush("/dev/stderr")
+}
 
 {
 	fix_line()
@@ -1062,7 +1146,8 @@ $0 ~ /^[ \r]*$/ { stat["blank_lines"]++; next }
 		next
 	}
 
-	for (i = 1; i <= NF; i++) clean_field(i)
+	# Most lines need no field cleanup; one regex on the whole line finds the ones that do.
+	if ($0 ~ NEEDS_CLEANING) for (i = 1; i <= NF; i++) clean_field(i)
 	for (k = 1; k <= ndates; k++) fix_date(datecol[k])
 
 	print > OUT
@@ -1115,9 +1200,29 @@ function clean_field(i,    v) {
 	if (v != $i) $i = v
 }
 
-function fix_date(c,    v, shape, used, fixed) {
+function fix_date(c,    v, shape, used, fixed, p, a, b, m, d, col_order) {
 	v = $c
 	if (v == "") return
+
+	# quick paths for the two most common layouts; everything else goes to date_shape()
+	if (v ~ /^[12][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]$/ && v !~ /-00/) {
+		if (substr(v, 6, 2) + 0 > 12 || substr(v, 9, 2) + 0 > 31) stat["date_out_of_range\t" c]++
+		return                                       # already YYYY-MM-DD
+	}
+	if (v ~ /^[0-9][0-9]?\/[0-9][0-9]?\/[0-9][0-9][0-9][0-9]$/) {   # 1/5/2024, 01/05/2024
+		split(v, p, "/")
+		a = p[1] + 0; b = p[2] + 0
+		col_order = (c in order) ? order[c] : DEFAULT_ORDER
+		if (a > 12 && b <= 12)      used = "dmy"
+		else if (b > 12 && a <= 12) used = "mdy"
+		else                        used = col_order
+		if (used != col_order && (c in order)) stat["date_flipped\t" c]++
+		if (used == "dmy") { m = b; d = a } else { m = a; d = b }
+		if (m == 0 || d == 0 || p[3] + 0 == 0) { $c = ""; stat["date_blanked\t" c]++; return }
+		if (m > 12 || d > 31) stat["date_out_of_range\t" c]++
+		$c = sprintf("%s-%02d-%02d", p[3], m, d)
+		return
+	}
 	shape = date_shape(v, D)
 	if (shape == "short") {
 		used = resolve_short(D, (c in order) ? order[c] : DEFAULT_ORDER)
@@ -1128,6 +1233,80 @@ function fix_date(c,    v, shape, used, fixed) {
 	else if (date_out_of_range(D)) stat["date_out_of_range\t" c]++
 	$c = fixed
 }
+END_OF_PROGRAM
+
+program score_encoding.awk <<'END_OF_PROGRAM'
+# score_encoding.awk -- how much a decoded sample looks like real text.
+#
+#   iconv -f CANDIDATE -t UTF-8 < sample | LC_ALL=C awk -f score_encoding.awk
+#
+# Used when "file" can't name the encoding (it calls GBK, Big5 and EUC-KR "iso-8859-1",
+# Shift_JIS "unknown-8bit"). The main script decodes a sample with each candidate and keeps
+# the one with the highest score. Decoding with the wrong encoding still produces
+# characters, but rarely common ones, so the score counts common characters:
+#
+#   +3  one of the most common Chinese, Japanese or Korean characters (lists below)
+#   +2  hiragana                       (Japanese; wrong decodes almost never produce it)
+#   +1  an accented Latin letter or typographic quote/dash on its own, as in "café"
+#   -1  accented Latin letters in a run, as in "ÖÐ¹úµÄ" (the look of mojibake)
+#   -1  control characters, private-use characters, halfwidth katakana
+#
+# Prints one number. To tune it for your data, add characters to the COMMON lists.
+
+BEGIN {
+	for (i = 1; i < 256; i++) ord[sprintf("%c", i)] = i
+
+	COMMON = \
+		"的一是不了人我在有他这中大来上个国和也子时道出而要于就下得可你年生自会那后能对着事其里所去" \
+		"行过家十用发天如然作方成者多日都三小军二无同么经法当起与好看学进种将还分此心前面又定见只主" \
+		"没公从文化史学社书研究新论集资料数据分析图版选全编" \
+		"這來個國時於會後對著裡過發軍無麼經當與學進種將還見沒從歷書論資數據圖選編" \
+		"日本語東京大学研究所会社会館年月出版集全巻史論文化新聞書店" \
+		"이의가는에을를한하고서지기사로대도와과리수시자정국일다어보나우그인적들것전부상있없중제화문학연" \
+		"王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾萧田董袁潘于蒋蔡余杜叶程魏" \
+		"張劉陳楊黃趙吳孫馬許韓馮鄧蕭葉羅鄭謝" \
+		"佐藤鈴木高橋渡辺伊山本中村小林加吉田松井上斎木清水森池阿部石川前野" \
+		"김박최강조윤장임한오서신권황안송류홍전고문양손배백허유남심노하곽성차주우구민진지엄채원천방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제모탁국어은편용예봉경봉사부황보"
+	HIRAGANA_LO = 12353; HIRAGANA_HI = 12438        # U+3041 - U+3096
+}
+
+{
+	line = $0
+	n = length(line)
+	prev_latin = 0
+	i = 1
+	while (i <= n) {
+		b = ord[substr(line, i, 1)]
+		if (b < 128) { i++; prev_latin = 0; continue }
+
+		if (b >= 240)      { len = 4; cp = (b - 240) }
+		else if (b >= 224) { len = 3; cp = (b - 224) }
+		else if (b >= 192) { len = 2; cp = (b - 192) }
+		else               { i++; score--; continue }     # stray continuation byte
+		for (k = 1; k < len; k++) cp = cp * 64 + ord[substr(line, i + k, 1)] - 128
+		ch = substr(line, i, len)
+		i += len
+
+		latin = (cp >= 192 && cp <= 383) || (cp >= 8211 && cp <= 8230)
+		if (latin) {
+			# alone between ASCII characters: +1; next to another one: -1 for both
+			if (prev_latin) score -= 2
+			else if (ord[substr(line, i, 1)] < 128) score++
+			prev_latin = 1
+			continue
+		}
+		prev_latin = 0
+
+		if (index(COMMON, ch))                             score += 3
+		else if (cp >= HIRAGANA_LO && cp <= HIRAGANA_HI)   score += 2
+		else if (cp >= 128 && cp <= 159)                   score--     # C1 controls
+		else if (cp >= 57344 && cp <= 63743)               score--     # private use
+		else if (cp >= 65377 && cp <= 65439)               score--     # halfwidth katakana
+		else if (cp == 65533)                              score -= 2  # replacement character
+	}
+}
+
+END { print score + 0 }
 END_OF_PROGRAM
 
 program report.awk <<'END_OF_PROGRAM'

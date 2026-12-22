@@ -1,0 +1,1169 @@
+#!/usr/bin/env bash
+#
+# filefix -- convert delimited files (and .xlsx) to clean UTF-8 tab-delimited files.
+#
+# What happens to each file, in order:
+#
+#   1. Excel        .xlsx goes through excel2tsv first
+#   2. encoding     converted to UTF-8 (Windows-1252, UTF-16, Big5, GB18030, ...)
+#   3. lines        normalize_lines.awk: DOS records joined into one line each,
+#                   byte-order mark and leading blank lines removed
+#   4. delimiter    detect_delimiter.awk picks tab, comma, pipe, semicolon or caret
+#   5. to TSV       commas via csv_to_tsv.awk, other delimiters by swapping the character
+#   6. header       split off and cleaned; with -h, renamed using a header map
+#   7. dates        columns whose name contains "date" (but not year/month/day/note);
+#                   detect_dates.awk decides month-first or day-first for each
+#   8. records      the body is split into one chunk per CPU and fix_records.awk cleans
+#                   the chunks in parallel (characters, nulls, field counts, dates)
+#   9. output       header + clean chunks -> NAME_fixed.tsv, bad records -> NAME_error,
+#                   messages -> filefix_NAME.log
+#
+# Layout of this file:
+#   settings and helpers  messages, spinner, cleanup
+#   steps                 detect_encoding, fix_file (the order above)
+#   main                  options, requirements, the loop over input files
+#   EMBEDDED PROGRAMS     the awk programs and header maps, at the end of the file.
+#                         Each is a normal awk file inside a  program NAME <<'END_OF_PROGRAM'
+#                         block; filefix writes them to its working folder at startup and
+#                         runs them from there, so awk error messages name the program.
+#                         To add a header type, add a  header_map NAME  block.
+#
+# Settings you can change through the environment:
+#   FILEFIX_TMPDIR      where the working copy goes (default: current directory). It needs
+#                       room for about two copies of the largest input file.
+#   FILEFIX_YEAR_PIVOT  two-digit years below this are 20xx, the rest 19xx
+#                       (default: this year + 10, so 36 in 2026)
+#   FILEFIX_JOBS        number of chunks processed in parallel (default: number of CPUs)
+#
+# Requirements: bash 4.3+, GNU coreutils (split -n), file, iconv, awk (gawk or mawk).
+# pv is used for a progress bar if it is installed. .xlsx files need excel2tsv.
+
+shopt -s nullglob
+
+libdir=""          # set by install_programs: where the embedded programs are written
+AWK=$(command -v gawk || command -v awk)
+
+quiet="no"
+header_type=""
+header_map_file=""    # set when -h names a .map file instead of a built-in type
+date_order=""
+logpath="."
+specified_outfile=""
+spinner_pid=""
+work=""
+
+usage() {
+	cat <<-EOF
+	This tool converts csv data to tsv, performs basic cleaning, and does field frequency counts
+	It detects date formats and converts MM-DD-YYYY and DD-MM-YYYY dates to YYYY-MM-DD.
+
+	Usage: filefix [options] file [file...]      (wildcards OK)
+	Options:
+	-h [$(header_types)|file.map] (provide normalized headers)
+	-d [us|uk] month/day order for dates that could be either (default: detected per field)
+	-n no messages (suppress interactive output)
+	-o output file name (one input file only)
+	-p path to log file
+	EOF
+}
+
+header_types() {
+	printf '%s\n' "${!HEADER_MAPS[@]}" | sort | paste -sd '|'
+}
+
+# ---------- messages ----------
+
+# progress for the person watching; not logged
+say() {
+	[[ $quiet == "no" ]] && echo "$*"
+}
+
+# goes to the log file, and to the screen unless -n
+log_msg() {
+	[[ -n $logfile ]] && echo "$*" >> "$logfile"
+	[[ $quiet == "no" ]] && echo "$*"
+}
+
+# log every line read from stdin
+log_lines() {
+	local line
+	while IFS= read -r line; do log_msg "$line"; done
+}
+
+die() {
+	echo "filefix: $*" >&2
+	exit 1
+}
+
+start_spinner() {
+	[[ $quiet == "no" ]] || return
+	echo -n "$1"
+	while true; do echo -n "."; sleep 1; done &
+	spinner_pid=$!
+}
+
+stop_spinner() {
+	[[ -n $spinner_pid ]] || return
+	kill "$spinner_pid" 2>/dev/null
+	wait "$spinner_pid" 2>/dev/null
+	spinner_pid=""
+	echo
+}
+
+cleanup() {
+	stop_spinner
+	local running
+	running=$(jobs -p)
+	[[ -n $running ]] && kill $running 2>/dev/null    # chunk jobs still going after Ctrl-C
+	[[ -n $work && -d $work ]] && rm -rf "$work"
+}
+
+# ---------- steps ----------
+
+# iconv name for the file's encoding
+detect_encoding() {
+	local charset
+	charset=$(file -b --mime-encoding -- "$1")
+	case ${charset,,} in
+		utf-16le)              echo "UTF-16LE" ;;
+		utf-16be)              echo "UTF-16BE" ;;
+		# "file" says iso-8859-1 for most Windows files. Windows-1252 is the same apart
+		# from 0x80-0x9F, where it has the curly quotes, dashes and the double dagger.
+		iso-8859-1|latin1)     echo "WINDOWS-1252" ;;
+		iso-8859-15)           echo "ISO-8859-15" ;;
+		big5)                  echo "BIG5" ;;
+		gb2312|gbk|gb18030)    echo "GB18030" ;;
+		unknown-8bit)
+			# Not valid UTF-8 throughout. If it has UTF-8 sequences it is UTF-8 with a few
+			# bad bytes (dropped); otherwise it is Windows-1252 with characters in 0x80-0x9F.
+			if LC_ALL=C grep -qa $'[\xc2-\xf4][\x80-\xbf]' -- "$1"; then
+				echo "UTF-8"
+			else
+				echo "WINDOWS-1252"
+			fi
+			;;
+		*)                     echo "UTF-8" ;;
+	esac
+}
+
+# number:name for each field, in columns if "column" is installed
+list_fields() {
+	"$AWK" -F'\t' '{ for (i = 1; i <= NF; i++) print i ":" $i; exit }' "$1" |
+		if command -v column >/dev/null 2>&1; then column; else cat; fi
+}
+
+fix_file() {
+	local infile="$1" finalfile="$2" errorfile="$3"
+	local src encoding dosfile=0 skipped delim map numfields labeled
+	local datecols others orders chunk good bad
+	local -a pids=()
+
+	rm -rf "${work:?}"/*          # leaves .lib (the installed programs) in place
+
+	log_msg "################ Processing ${infile} #####################"
+
+	# 1. Excel
+	src="$infile"
+	if [[ ${infile,,} == *.xlsx ]]; then
+		command -v excel2tsv >/dev/null 2>&1 || { log_msg "excel2tsv is not installed -- can't convert ${infile}"; return 1; }
+		say "Excel file detected -- converting"
+		# convert a copy, so excel2tsv's .tsv can't overwrite a file next to the original
+		cp -- "$infile" "$work/sheet.xlsx"
+		( cd "$work" && excel2tsv sheet.xlsx ) || { log_msg "excel2tsv failed on ${infile}"; return 1; }
+		src="$work/sheet.tsv"
+		[[ -f $src ]] || { log_msg "excel2tsv did not produce a .tsv for ${infile}"; return 1; }
+		if [[ $(head -c 1 "$src") == $'\t' ]]; then
+			cut -f2- "$src" > "$work/sheet_cut.tsv" && mv "$work/sheet_cut.tsv" "$src"
+		fi
+	fi
+
+	if [[ $(head -c 10000 "$src" | wc -l) -eq 0 ]]; then
+		log_msg "No newlines could be detected in the first 10,000 characters. Please verify file"
+		return 1
+	fi
+
+	# 2. encoding
+	say "Correcting encoding"
+	encoding=$(detect_encoding "$src")
+	[[ $encoding != "UTF-8" ]] && log_msg "Converting from ${encoding} to UTF-8"
+	$reader "$src" | iconv -f "$encoding" -t UTF-8 -c | tr -d '\000' > "$work/utf8"
+	[[ -f $work/sheet.tsv ]] && rm -f "$work/sheet.tsv" "$work/sheet.xlsx"
+
+	# 3. one record per line
+	head -n 1 "$work/utf8" | grep -q $'\r' && dosfile=1
+	LC_ALL=C "$AWK" -v DOS="$dosfile" -v REPORT="$work/skipped" \
+		-f "$libdir/normalize_lines.awk" "$work/utf8" > "$work/lines"
+	rm -f "$work/utf8"
+	skipped=$(<"$work/skipped")
+	(( skipped > 0 )) && log_msg "First line contains only whitespace, deleted ${skipped} leading blank lines"
+
+	# 4. delimiter
+	delim=$(head -n 20 "$work/lines" | LC_ALL=C "$AWK" -f "$libdir/detect_delimiter.awk")
+	if [[ -z $delim ]]; then
+		log_msg "${infile} doesn't appear to be tab, comma, pipe, semicolon or caret delimited.
+Please supply a different file or correct the first line.
+"
+		return 1
+	fi
+	log_msg "Delimiter: ${delim}"
+
+	# 5. to tab-delimited
+	say "Normalizing format"
+	case $delim in
+		tab)       mv "$work/lines" "$work/tsv" ;;
+		comma)     LC_ALL=C "$AWK" -f "$libdir/csv_to_tsv.awk" < "$work/lines" > "$work/tsv" ;;
+		pipe)      tr '|' '\t' < "$work/lines" > "$work/tsv" ;;
+		semicolon) tr ';' '\t' < "$work/lines" > "$work/tsv" ;;
+		caret)     tr '^' '\t' < "$work/lines" > "$work/tsv" ;;
+	esac
+	rm -f "$work/lines"
+
+	# 6. header
+	head -n 1 "$work/tsv" > "$work/header_raw"
+	tail -n +2 "$work/tsv" > "$work/body"
+	rm -f "$work/tsv"
+
+	map=""
+	if [[ -n $header_type ]]; then
+		say "Performing ${header_type} header normalization"
+		map=${header_map_file:-$libdir/headers/${header_type}.map}
+	fi
+	LC_ALL=C "$AWK" -v MAP="$map" -v REPORT="$work/header_report" \
+		-f "$libdir/normalize_header.awk" "$work/header_raw" > "$work/header"
+	if [[ -s $work/header_report ]]; then
+		log_msg "Header changes:"
+		log_lines < "$work/header_report"
+	fi
+
+	numfields=$("$AWK" -F'\t' '{ print NF; exit }' "$work/header")
+	labeled=$("$AWK" -F'\t' '{ for (i = 1; i <= NF; i++) if ($i ~ /[A-Za-z0-9]/) n++; print n + 0; exit }' "$work/header")
+
+	log_msg ""
+	log_msg "The following ${numfields} fields were detected in ${infile}"
+	list_fields "$work/header" | log_lines
+	log_msg ""
+	if [[ $numfields -ne $labeled ]]; then
+		log_msg "$numfields fields detected but $labeled fields with labels were detected.
+
+WARNING: DISPARITY BETWEEN NUMBER OF FIELDS AND NUMBER OF LABELS USUALLY INDICATES DATA PROBLEMS -- INSPECT FILE.
+"
+	fi
+
+	# 7. date fields: the name contains "date" but not year, month, day or note
+	datecols=$("$AWK" -F'\t' '{
+		for (i = 1; i <= NF; i++) {
+			n = tolower($i)
+			if (n ~ /date/ && n !~ /year|month|day|note/) printf "%s%d", (found++ ? " " : ""), i
+		}
+		exit }' "$work/header")
+	others=$("$AWK" -F'\t' '{
+		for (i = 1; i <= NF; i++) {
+			n = tolower($i)
+			if (n !~ /date/ && n ~ /fecha|nacimiento|^dob$|birth|expir/) printf "%s%s", (found++ ? ", " : ""), $i
+		}
+		exit }' "$work/header")
+
+	# 8a. split the body into chunks (no counting needed: split by size, on line boundaries)
+	split -n "l/${jobs}" "$work/body" "$work/chunk_"
+	rm -f "$work/body"
+
+	# 7 (continued). decide the date order from a sample of every chunk
+	orders=""
+	if [[ -n $datecols ]]; then
+		for chunk in "$work"/chunk_??; do head -n 200 "$chunk"; done > "$work/date_sample"
+		LC_ALL=C "$AWK" -v COLS="$datecols" -v NUMFIELDS="$numfields" -v DEFAULT_ORDER="mdy" -v FORCED="$date_order" \
+			-f "$libdir/dates.awk" -f "$libdir/detect_dates.awk" \
+			"$work/header" "$work/date_sample" > "$work/date_report"
+		orders=$(head -n 1 "$work/date_report")
+		log_msg "The following date fields will be converted to YYYY-MM-DD (non-dates are blanked):"
+		tail -n +2 "$work/date_report" | log_lines
+		log_msg ""
+	fi
+	[[ -n $others ]] && log_msg "These fields may hold dates but are not converted (their names don't contain \"date\"): ${others}"
+
+	# 8b. clean the chunks in parallel
+	start_spinner "Analyzing ${infile}. Please be patient"
+	for chunk in "$work"/chunk_??; do
+		: > "${chunk}.out"
+		LC_ALL=C "$AWK" -v NUMFIELDS="$numfields" -v DATECOLS="$datecols" -v ORDERS="$orders" \
+			-v DEFAULT_ORDER="${date_order:-mdy}" -v PIVOT="$year_pivot" \
+			-v OUT="${chunk}.out" -v BAD="${chunk}.bad" -v STATS="${chunk}.stats" \
+			-f "$libdir/dates.awk" -f "$libdir/fix_records.awk" "$chunk" &
+		pids+=("$!")
+	done
+	wait "${pids[@]}"
+	stop_spinner
+
+	# 9. output
+	cat "$work/header" "$work"/chunk_??.out > "$finalfile"
+
+	local badfiles=("$work"/chunk_??.bad)
+	rm -f "$errorfile"
+	(( ${#badfiles[@]} > 0 )) && cat "${badfiles[@]}" > "$errorfile"
+
+	"$AWK" -F'\t' '
+		{ key = (NF == 3) ? $1 "\t" $2 : $1; total[key] += $NF }
+		END { for (k in total) print k "\t" total[k] }' "$work"/chunk_??.stats > "$work/stats"
+	LC_ALL=C "$AWK" -f "$libdir/report.awk" "$work/header" "$work/stats" | log_lines
+
+	good=$("$AWK" -F'\t' '$1 == "good" { print $2 }' "$work/stats")
+	bad=$("$AWK" -F'\t' '$1 == "bad" { print $2 }' "$work/stats")
+	log_msg "${good:-0} records have been output to ${finalfile}"
+	[[ -f $errorfile ]] && log_msg "${bad:-0} bad records were output to ${errorfile}"
+	return 0
+}
+
+
+# Write the embedded programs and header maps (end of this file) to the working folder.
+install_programs() {
+	local name
+	libdir="$work/.lib"
+	mkdir -p "$libdir/headers"
+	for name in "${!PROGRAMS[@]}"; do
+		printf '%s\n' "${PROGRAMS[$name]}" > "$libdir/$name"
+	done
+	for name in "${!HEADER_MAPS[@]}"; do
+		printf '%s\n' "${HEADER_MAPS[$name]}" > "$libdir/headers/$name.map"
+	done
+}
+
+# ---------- main ----------
+
+main() {
+	trap cleanup EXIT
+	trap 'exit 130' INT TERM
+
+	# ---------- options ----------
+
+	while getopts "h:d:no:p:" opt; do
+		case $opt in
+			h)
+				if [[ -n ${HEADER_MAPS[${OPTARG,,}]+set} ]]; then
+					header_type="${OPTARG,,}"
+				elif [[ -f $OPTARG ]]; then             # your own map file
+					header_map_file=$(readlink -f -- "$OPTARG")
+					header_type="${OPTARG##*/}"
+					header_type="${header_type%.map}"
+				else
+					die "Only $(header_types) header normalization is supported (or give the path of a .map file)"
+				fi
+				;;
+			d)
+				case ${OPTARG,,} in
+					us|us-single|mdy) date_order="mdy" ;;
+					uk|uk-single|dmy) date_order="dmy" ;;
+					*) die "-d must be us or uk" ;;
+				esac
+				;;
+			n) quiet="yes" ;;
+			o) specified_outfile="$OPTARG" ;;
+			p) logpath="${OPTARG%/}" ;;
+			*) usage >&2; exit 1 ;;
+		esac
+	done
+	shift $((OPTIND - 1))
+
+	filelist=("$@")
+
+	# older usage: "filefix file us-single" / "filefix file uk-single"
+	case ${filelist[-1]:-} in
+		us-single) date_order="mdy"; unset 'filelist[-1]' ;;
+		uk-single) date_order="dmy"; unset 'filelist[-1]' ;;
+	esac
+
+	if [[ ${#filelist[@]} -eq 0 ]]; then
+		usage
+		exit
+	fi
+
+	[[ -n $specified_outfile && ${#filelist[@]} -gt 1 ]] && die "-o can only be used with one input file"
+	[[ -d $logpath ]] || die "log path ${logpath} is not a folder"
+
+	# ---------- requirements ----------
+
+	missing=0
+	for package in file iconv split "$AWK"; do
+		if ! command -v "$package" >/dev/null 2>&1; then
+			echo "Package ${package} not installed." >&2
+			missing=1
+		fi
+	done
+	[[ -n $AWK ]] || { echo "Package awk not installed." >&2; missing=1; }
+	[[ $missing -eq 1 ]] && exit 1
+
+	reader="cat"
+	[[ $quiet == "no" ]] && command -v pv >/dev/null 2>&1 && reader="pv"
+
+	jobs=${FILEFIX_JOBS:-$(nproc 2>/dev/null || echo 4)}
+	(( jobs < 1 )) && jobs=1
+	(( jobs > 16 )) && jobs=16
+
+	year_pivot=${FILEFIX_YEAR_PIVOT:-$(( 10#$(date +%y) + 10 ))}
+
+	work=$(mktemp -d "${FILEFIX_TMPDIR:-.}/.filefix_work.XXXXXX") || die "can't create a working folder in ${FILEFIX_TMPDIR:-.}"
+
+	install_programs
+
+	# ---------- each input file ----------
+
+	for file in "${filelist[@]}"; do
+		logfile=""
+		if [[ ! -f $file ]]; then
+			echo "The input file ${file} could not be found" >&2
+			continue
+		fi
+
+		dir=$(dirname -- "$file")
+		name=$(basename -- "$file")
+		stem="${name%.*}"
+		[[ -z $stem ]] && stem="$name"            # a name like ".data"
+
+		finalfile="${dir}/${stem}_fixed.tsv"
+		[[ -n $specified_outfile ]] && finalfile="$specified_outfile"
+		errorfile="${file}_error"
+		logfile="${logpath}/filefix_${stem}.log"
+
+		if [[ $(readlink -f -- "$finalfile") == $(readlink -f -- "$file") ]]; then
+			echo "Output file ${finalfile} would overwrite the input -- skipping" >&2
+			continue
+		fi
+
+		rm -f "$finalfile" "$logfile"
+		[[ -n $specified_outfile ]] && log_msg "Output file for ${file} will be named ${finalfile}"
+
+		fix_file "$file" "$finalfile" "$errorfile"
+	done
+}
+
+
+# =====================================================================================
+# EMBEDDED PROGRAMS
+#
+# Everything below is data for the steps above: awk programs and header maps. Each block
+# is stored as it is written (the quoted 'END_OF_...' marker means bash changes nothing
+# inside it) and written to the working folder by install_programs.
+# =====================================================================================
+
+declare -A PROGRAMS HEADER_MAPS
+program()    { PROGRAMS[$1]=$(cat); }
+header_map() { HEADER_MAPS[$1]=$(cat); }
+
+# ---------- header maps (filefix -h NAME) ----------
+
+header_map item <<'END_OF_MAP'
+# Item header normalization (filefix -h item)
+#
+# canonical_name   regex (matched against the lowercased field name with spaces and
+#                  punctuation removed; anchor with ^ and $)
+#
+# Rules run top to bottom; each renames the first not-yet-renamed field it matches.
+# Put more specific rules above more general ones.
+
+id               ^(.*item.*id|record.*item|z30reckey)$
+hold_id          ^(lhrcontrolnumber|mfhd.*id|z30hol.*)$
+bib_id           ^(.*bib.*id.*|mms.*id|record.*bib.*)$
+material_type    ^(.*mat.*type|.*mat.*format|zm.*type|mediaitm|z30material)$
+status           ^[^p]*tatus.?.?$
+itype            ^(itype.*|itemt.*|per.i.*type|per.*i.*type.?code)$
+loan_type        ^(loantype|itempolicy|policy)$
+checkin_note     ^(fulfillmentnote|imessage|imsg|message|messageitem|msg|checkinnote|notecheckin)$
+libhas           ^(holdings|libhas.*|summaryhold.*)$
+staff_note       ^(int.*note|.*copynonp.*note|staffnote)$
+description      ^(descnote|note.?desc.*)$
+public_note      ^(gennote|item.?note|.*[^n]publicnote|note|note.?item|notegeneral|opacmsg|public.?note|z30noteopac)$
+copy             ^(copy|copy.?n[uo].*|.*copyid)$
+volume           ^vol.*$
+chronology       ^chron.*$
+enumeration      ^.*enum.*$
+caption          ^.*caption.*$
+freetext         ^.*freetext.*$
+pieces           ^.*pieces.*$
+temp_location    ^temp.*loc.*$
+location         ^(location|.*perm.*loc.*code|.*perm.*location|.*shel.*location)$
+call_number      ^(callcheckin|callitem|callnumitem|display.?call.?n.*|itemcallnumber|itemclassnumber|permanentcallnumber|shelfmark)$
+year             ^.*year$
+barcode          ^[^p].*arcode$
+END_OF_MAP
+
+header_map loan <<'END_OF_MAP'
+# Loan header normalization (filefix -h loan)
+#
+# canonical_name   regex (matched against the lowercased field name with spaces and
+#                  punctuation removed; anchor with ^ and $)
+#
+# Rules run top to bottom; each renames the first not-yet-renamed field it matches.
+# Put more specific rules above more general ones.
+
+patron_barcode   ^[up].*barcode$
+patron_barcode   ^patronno.*$
+patron_barcode   ^cardnumber$
+patron_barcode   ^barcode.*p.*$
+item_barcode     ^i.*barcode$
+item_barcode     ^barcode.*i.*$
+out_date         ^out.*date$
+out_date         ^charge.*date$
+out_date         ^checkout.*date$
+service_point_id ^charge.*loc.*$
+out_date         ^checkedout$
+out_date         ^l.*check.?.?outdate$
+out_date         ^datecheck.?.?out$
+out_date         ^(loandate|issuedate)$
+due_date         ^due.*date$
+due_date         ^i.*due.*date$
+due_date         ^onloan$
+due_date         ^current.*due.*date$
+due_date         ^date.*due$
+renewal_count    ^tot.*renew.*$
+renewal_count    ^renew.*$
+next_item_status ^[^p]*tatus$
+item_barcode     ^[^p].*arcode$
+END_OF_MAP
+
+header_map user <<'END_OF_MAP'
+# User header normalization (filefix -h user)
+#
+# canonical_name   regex (matched against the lowercased field name with spaces and
+#                  punctuation removed; anchor with ^ and $)
+#
+# Rules run top to bottom; each renames the first not-yet-renamed field it matches.
+# Put more specific rules above more general ones.
+
+id               ^(id.*|record.*patron|record|[pu].*id|patronn.*)$
+expiry_date      ^(.*expir.*|exp.*)$
+patron_group     ^(.*category|category.*|.*group|p.*type|p.*code|group)$
+first_name       ^(fi.*name|.*give.*nam.*)$
+middle_name      ^(m.*name|mi)$
+name             ^pat.*name$
+last_name        ^.*[fls].*name$
+phone            ^([pt].*phone|phone.*|[pt].*phonen.*)$
+cell_phone       ^(.*cell.*|.*mobile.*)$
+addr_line1       ^(.*addr1?|.*address1?|.*[^2-4]line1)$
+addr_line2       ^(.*addr2|.*address2|.*line2)$
+email            ^.*email.*$
+city             ^.*city$
+postal_code      ^(.*zip|.*pos.*code)$
+region           ^(.*state|.*province|.*region)$
+note             ^(.*note.*|comment)$
+barcode          ^([^i].*arcode|.*card.*)$
+END_OF_MAP
+
+# ---------- awk programs ----------
+
+program normalize_lines.awk <<'END_OF_PROGRAM'
+# normalize_lines.awk -- make one record per line before anything else runs.
+#
+#   - removes a UTF-8 byte-order mark at the start of the file
+#   - DOS files (-v DOS=1): records end in CR LF, so a bare LF is a line break inside a
+#     field. It becomes a space and the CR LF becomes a plain LF.
+#   - drops blank lines before the header
+#
+# This runs on the whole file before it is split into chunks, so a record that spans
+# lines is joined before it can be cut in two.
+#
+# Prints the number of leading blank lines it dropped to the file named by REPORT.
+
+BEGIN { if (DOS) RS = "\r\n" }
+
+NR == 1 { sub("^\357\273\277", "") }
+
+DOS { gsub(/\n/, " "); sub(/\r$/, "") }
+
+!started && /^[ \t\r]*$/ { skipped++; next }
+
+{ started = 1; print }
+
+END { if (REPORT != "") print skipped + 0 > REPORT }
+END_OF_PROGRAM
+
+program detect_delimiter.awk <<'END_OF_PROGRAM'
+# detect_delimiter.awk -- decide which character separates the fields.
+#
+# Reads the first lines of a file and prints one word: tab, comma, pipe, semicolon or caret
+# (nothing if no candidate appears on the first line).
+#
+# For each candidate it counts how often the character appears on each line, ignoring
+# anything inside double quotes. The score is
+#     (count on the first line) x (share of lines with that same count)
+# so a delimiter that splits every line into the same number of fields wins, and a stray
+# ";" or "," inside one header name does not.
+#
+# To add a delimiter, add it to the two lists in BEGIN.
+
+BEGIN {
+	ncand = split("tab comma pipe semicolon caret", name, " ")
+	char[1] = "\t"; char[2] = ","; char[3] = "|"; char[4] = ";"; char[5] = "^"
+}
+
+{
+	sub(/\r$/, "")
+	line = $0
+	gsub(/"[^"]*"/, "", line)               # drop quoted text
+	lines++
+	for (i = 1; i <= ncand; i++) {
+		c = count(line, char[i])
+		if (lines == 1) first[i] = c
+		else if (c == first[i]) same[i]++
+	}
+}
+
+END {
+	best = 0; pick = ""
+	for (i = 1; i <= ncand; i++) {
+		if (first[i] == 0) continue
+		agree = (lines > 1) ? (same[i] + 0) / (lines - 1) : 1
+		score = first[i] * agree
+		# a tie goes to the candidate listed first (tab, then comma...)
+		if (score > best || (pick == "" && score == 0)) { best = score; pick = name[i] }
+	}
+	print pick
+}
+
+function count(s, ch,    n, k) {
+	n = 0
+	while ((k = index(s, ch)) > 0) { n++; s = substr(s, k + 1) }
+	return n
+}
+END_OF_PROGRAM
+
+program csv_to_tsv.awk <<'END_OF_PROGRAM'
+# csv_to_tsv.awk -- comma-delimited text to tab-delimited text, one record per line.
+#
+# Lines without a double quote are split on commas directly (most lines, and fast).
+# Lines where every field is quoted ("a","b, c","d") and nothing else needs care are
+# handled in one step too. Any other line with quotes is parsed field by field:
+#   "quoted, text"      -> quoted, text      ("" inside quotes is one ")
+#   "a "stray" quote    -> text after the closing quote is kept, up to the next comma
+#   ab"c                -> a quote inside an unquoted field is just a character
+# If a quoted field is still open at the end of the line, the next line is part of the
+# same field, so lines are joined until the field closes, up to MAX_JOIN lines. If it
+# never closes (a stray quote), the first line is used on its own (the open field runs
+# to the end of that line) and the lines after it are read again as new records, so one
+# bad quote can't swallow the rest of the file.
+#
+# Tabs, CRs and line breaks inside fields become spaces.
+
+BEGIN {
+	MAX_JOIN = 50
+	nback = 0
+
+	while (read_line()) {
+		first = LINE
+		record = LINE
+		n = 0
+		while (!parse_csv(record) && n < MAX_JOIN - 1 && read_line()) {
+			held[++n] = LINE
+			record = record "\n" LINE
+		}
+		if (!CSV_CLOSED && n > 0) {
+			# the quote never closed: use the first line alone, read the others again
+			for (i = n; i >= 1; i--) back[++nback] = held[i]
+			parse_csv(first)
+		}
+		print CSV_OUT
+	}
+}
+
+# next physical line into LINE (lines pushed back are read first); 0 at end of input
+function read_line() {
+	if (nback > 0) { LINE = back[nback--]; return 1 }
+	if ((getline LINE) > 0) { gsub(/\r/, " ", LINE); return 1 }
+	return 0
+}
+
+# Parse one record into CSV_OUT (tab-delimited). Returns 1 if every quoted field was
+# closed, 0 if the last one is still open (CSV_CLOSED holds the same answer).
+function parse_csv(s,    out, f, sep) {
+	CSV_CLOSED = 1
+	if (index(s, "\"") == 0) {
+		gsub(/\t/, " ", s)
+		gsub(/,/, "\t", s)
+		CSV_OUT = s
+		return 1
+	}
+
+	# every field quoted, with nothing tricky inside: "a","b, c","d"
+	if (s ~ /^".*"$/ && index(s, "\"\"") == 0) {
+		out = substr(s, 2, length(s) - 2)
+		if (index(out, "\t")) gsub(/\t/, " ", out)
+		gsub(/","/, "\t", out)
+		if (index(out, "\"") == 0) { CSV_OUT = out; return 1 }
+	}
+
+	out = ""; sep = ""
+	while (1) {
+		if (substr(s, 1, 1) == "\"") {
+			if (match(s, /^"([^"]|"")*"/)) {
+				f = substr(s, 2, RLENGTH - 2)
+				gsub(/""/, "\"", f)
+				s = substr(s, RLENGTH + 1)
+				match(s, /^[^,]*/)                  # text after the closing quote
+				f = f substr(s, 1, RLENGTH)
+				s = substr(s, RLENGTH + 1)
+			} else {
+				f = substr(s, 2)                    # never closed
+				s = ""
+				CSV_CLOSED = 0
+			}
+		} else {
+			match(s, /^[^,]*/)
+			f = substr(s, 1, RLENGTH)
+			s = substr(s, RLENGTH + 1)
+		}
+		gsub(/[\t\n]/, " ", f)
+		out = out sep f
+		sep = "\t"
+		if (s == "") break
+		s = substr(s, 2)                            # the comma
+	}
+	CSV_OUT = out
+	return CSV_CLOSED
+}
+END_OF_PROGRAM
+
+program normalize_header.awk <<'END_OF_PROGRAM'
+# normalize_header.awk -- clean the header line and, optionally, rename fields from a map.
+#
+#   awk -v MAP=item.map -f normalize_header.awk header.tsv
+#   awk -f normalize_header.awk header.tsv                  (clean only, no renaming)
+#
+# Prints the new header on stdout and a report (one line per rename, duplicates and
+# unmapped fields) on the file named by REPORT.
+#
+# Header maps (the header_map blocks at the end of filefix, or a file given with -h)
+# have one rule per line:
+#
+#     canonical_name    regex
+#
+# The regex is matched against the field name after it is lowercased and stripped of
+# spaces and punctuation, so write it in lowercase. Anchor it with ^ and $ to match the
+# whole name. Blank lines and lines starting with # are ignored.
+#
+# Rules are tried top to bottom. Each rule renames the first field (left to right) it
+# matches that hasn't been renamed already, the way the old sed rules did. A field that
+# has been renamed is never touched again, so later rules can't rename it a second time.
+# When a new variation turns up, add a rule above the one that catches it by mistake.
+
+BEGIN {
+	FS = OFS = "\t"
+	if (REPORT == "") REPORT = "/dev/stderr"
+	if (MAP != "") load_map(MAP)
+}
+
+NR == 1 {
+	for (i = 1; i <= NF; i++) {
+		name = $i
+		if (MAP != "") {
+			gsub(/[^0-9A-Za-z_#().-]/, "", name)
+		} else {
+			# no map: keep "=" so that Excel-style  =something  junk can be cut off
+			gsub(/[^0-9A-Za-z_#=().-]/, "", name)
+			sub(/=.*/, "", name)
+		}
+		original[i] = name
+		key[i] = tolower(name)
+		$i = name
+	}
+
+	for (r = 1; r <= nrules; r++) {
+		for (i = 1; i <= NF; i++) {
+			if (done[i] || key[i] == "" || key[i] !~ pattern[r]) continue
+			$i = canonical[r]
+			done[i] = r
+			break
+		}
+	}
+
+	if (MAP != "") report()
+	print
+	exit
+}
+
+function load_map(file,    line, parts, n) {
+	while ((getline line < file) > 0) {
+		if (line ~ /^[ \t]*(#|$)/) continue
+		n = split(line, parts, /[ \t]+/)
+		if (parts[1] == "") { parts[1] = parts[2]; parts[2] = parts[3]; n-- }  # leading spaces
+		if (n < 2) { print "map " file ": ignoring line without a regex: " line > REPORT; continue }
+		nrules++
+		canonical[nrules] = parts[1]
+		pattern[nrules] = parts[2]
+	}
+	close(file)
+}
+
+function report(    i, used, unmapped) {
+	for (i = 1; i <= NF; i++) {
+		if (done[i]) {
+			if (original[i] != $i) print "  " original[i] " -> " $i > REPORT
+			if (used[$i]++) print "WARNING: more than one field was renamed " $i " (field " i ", " original[i] ")" > REPORT
+		} else if (original[i] != "") {
+			unmapped = unmapped (unmapped == "" ? "" : ", ") original[i]
+		}
+	}
+	if (unmapped != "") print "  Not renamed: " unmapped > REPORT
+}
+END_OF_PROGRAM
+
+program dates.awk <<'END_OF_PROGRAM'
+# dates.awk -- date parsing shared by detect_dates.awk and fix_records.awk.
+#
+# Load it ahead of the script that uses it:
+#     awk -f dates.awk -f fix_records.awk ...
+#
+# date_shape(value, D) splits one value into parts and returns its shape:
+#
+#   "compact"  YYYYMMDD, possibly followed by more digits      20240105, 20240105103000
+#   "ymd"      year first                                       2024-01-05, 2024/1/5, 98-01-05
+#              (a two-digit first part counts as a year only if it is over 31)
+#   "named"    month written as a word                          Jan 5, 2024  5-Jan-24  2024-Jan-05
+#                                                               Fri, Jan 5 2024  January 5th 2024
+#   "short"    two short numbers, then the year                 01/05/2024  1-5-24  05.01.2024
+#              The month/day order is unknown: D["a"] and D["b"] hold the first two numbers,
+#              and resolve_short() decides which is the month.
+#   ""         not a date this file knows how to read
+#
+# For every shape except "short", D["y"], D["m"] and D["d"] are filled in.
+# Separators can be - / . , or spaces. A trailing time of day is ignored
+# (10:30, 10:30:00.000, T10:30:00Z, 10:30 PM, 10:30:00+01:00).
+#
+# To accept a new layout, add a case to date_shape() and return one of the shapes above.
+
+function date_shape(value, D,    v, n, p, i, m, mpos) {
+	split("", D)
+	v = value
+	if (v ~ /^[ "']|[ "']$/) gsub(/^[ "']+|[ "']+$/, "", v)
+
+	# time of day
+	if (index(v, ":")) sub(/[ T]+[0-9][0-9]?:[0-9][0-9](:[0-9][0-9]([.,][0-9]+)?)?( ?[AaPp]\.?[Mm]\.?)?( ?(Z|UTC|GMT|[+-][0-9][0-9]:?[0-9][0-9]))?$/, "", v)
+
+	# YYYYMMDD, maybe with a time glued on
+	if (length(v) >= 8 && v ~ /^(19|20)[0-9][0-9][0-9][0-9][0-9][0-9][0-9]*$/) {
+		D["y"] = substr(v, 1, 4); D["m"] = substr(v, 5, 2); D["d"] = substr(v, 7, 2)
+		return "compact"
+	}
+
+	n = split(v, p, /[-\/., ]+/)
+
+	# a leading weekday: "Fri, Jan 5 2024"
+	if (n == 4 && p[1] ~ /^[A-Za-z]+$/ && month_number(p[1]) == 0) {
+		p[1] = p[2]; p[2] = p[3]; p[3] = p[4]; n = 3
+	}
+	if (n != 3) return ""
+
+	mpos = 0
+	for (i = 1; i <= 3; i++) {
+		if (p[i] ~ /^[0-9]+(st|nd|rd|th)$/) sub(/[a-z]+$/, "", p[i])     # 5th -> 5
+		if (p[i] ~ /^[0-9]+$/) continue
+		m = month_number(p[i])
+		if (mpos || m == 0) return ""          # two words, or a word that isn't a month
+		mpos = i
+	}
+
+	if (mpos == 1) {                             # Jan 5 2024
+		D["m"] = month_number(p[1]); D["d"] = p[2]; D["y"] = p[3]
+	} else if (mpos == 2 && length(p[1]) == 4) { # 2024-Jan-05
+		D["m"] = month_number(p[2]); D["y"] = p[1]; D["d"] = p[3]
+	} else if (mpos == 2) {                      # 5-Jan-2024
+		D["m"] = month_number(p[2]); D["d"] = p[1]; D["y"] = p[3]
+	} else if (mpos == 3) {
+		return ""
+	}
+	if (mpos) return (is_year(D["y"]) && length(D["d"]) <= 2) ? "named" : ""
+
+	# all three parts are numbers
+	if (length(p[2]) > 2) return ""
+	if (length(p[1]) == 4 || (length(p[1]) == 2 && p[1] + 0 > 31)) {
+		if (length(p[3]) > 2) return ""
+		D["y"] = p[1]; D["m"] = p[2]; D["d"] = p[3]
+		return "ymd"
+	}
+	if (length(p[1]) > 2 || !is_year(p[3])) return ""
+	D["a"] = p[1]; D["b"] = p[2]; D["y"] = p[3]
+	return "short"
+}
+
+# 1-12 for a word starting with a month's first three letters (jan, Feb, MARCH, sept...), else 0
+function month_number(word,    i) {
+	if (length(word) < 3) return 0
+	i = index("janfebmaraprmayjunjulaugsepoctnovdec", tolower(substr(word, 1, 3)))
+	return (i % 3 == 1) ? (i + 2) / 3 : 0
+}
+
+function is_year(y) {
+	return y ~ /^[0-9]+$/ && (length(y) == 4 || length(y) == 2)
+}
+
+# The only reading a short date allows, or "" if both are possible (or neither).
+#   13/01/2024 can only be day-first, 01/13/2024 can only be month-first.
+function only_order(D,    a, b) {
+	a = D["a"] + 0; b = D["b"] + 0
+	if (a > 12 && b <= 12) return "dmy"
+	if (b > 12 && a <= 12) return "mdy"
+	return ""
+}
+
+# Fill D["m"] and D["d"] for a short date. A value that can only be read one way is read
+# that way; otherwise the column's order (mdy or dmy) decides. Returns the order used.
+function resolve_short(D, column_order,    ord) {
+	ord = only_order(D)
+	if (ord == "") ord = column_order
+	if (ord == "dmy") { D["d"] = D["a"]; D["m"] = D["b"] }
+	else              { D["m"] = D["a"]; D["d"] = D["b"] }
+	return ord
+}
+
+# Two-digit years below PIVOT are 20xx, the rest 19xx (PIVOT is set by the caller with -v).
+function full_year(y) {
+	if (length(y) != 2) return y + 0
+	return (y + 0 < PIVOT + 0) ? 2000 + y : 1900 + y
+}
+
+# YYYY-MM-DD from D, or "" for a zero month, day or year (00/00/0000, 2024-00-15).
+function format_date(D,    y) {
+	if (D["m"] + 0 == 0 || D["d"] + 0 == 0) return ""
+	y = full_year(D["y"])
+	if (y == 0) return ""
+	return sprintf("%04d-%02d-%02d", y, D["m"], D["d"])
+}
+
+function date_out_of_range(D) {
+	return D["m"] + 0 > 12 || D["d"] + 0 > 31
+}
+END_OF_PROGRAM
+
+program detect_dates.awk <<'END_OF_PROGRAM'
+# detect_dates.awk -- decide, column by column, whether short dates are month-first or day-first.
+#
+#   awk -v COLS="3 7" -v NUMFIELDS=12 -v DEFAULT_ORDER=mdy [-v FORCED=dmy] \
+#       -f dates.awk -f detect_dates.awk header.tsv sample.tsv
+#
+# The first file is the header (for column names), the second a sample of records taken
+# from every chunk. Prints:
+#   line 1:  the order for each column, e.g.  3:mdy 7:dmy
+#   then:    a report for the log
+#
+# How a column is decided. Each short date (01/05/2024) votes:
+#   first number > 12   -> day-first   (dmy)
+#   second number > 12  -> month-first (mdy)
+#   both <= 12          -> no vote
+# The column takes the side with votes. If both sides have votes it takes the majority and
+# warns. With no votes at all it uses DEFAULT_ORDER. FORCED (from -d) overrides all of this.
+# Year-first, compact and month-name dates don't need an order and don't vote.
+
+BEGIN {
+	FS = "\t"
+	ncols = split(COLS, col, " ")
+	label["mdy"] = "MM-DD-YYYY"; label["dmy"] = "DD-MM-YYYY"
+}
+
+FNR == NR { for (i = 1; i <= NF; i++) colname[i] = $i; next }
+
+NUMFIELDS && NF != NUMFIELDS { next }      # bad records don't vote
+
+{
+	for (k = 1; k <= ncols; k++) {
+		c = col[k]
+		v = $c
+		if (v ~ /^[ "']*$/ || tolower(v) ~ /^["' ]*\(?(null|n\/a)\)?["' ]*$/) continue
+		sampled[c]++
+		shape = date_shape(v, D)
+		if (shape == "") { unreadable[c]++; if (!(c in example)) example[c] = v; continue }
+		if (shape == "named") named++
+		if (shape != "short") continue
+		short[c]++
+		ord = only_order(D)
+		if (ord == "dmy") dmy[c]++
+		else if (ord == "mdy") mdy[c]++
+	}
+}
+
+END {
+	orders = ""
+	for (k = 1; k <= ncols; k++) {
+		c = col[k]
+		what = colname[c] " (field " c ")"
+		m = mdy[c] + 0; d = dmy[c] + 0
+
+		if (FORCED != "") {
+			ord = FORCED
+			msg[k] = what ": " label[ord] " (set with -d)"
+		} else if (m > 0 && d > 0) {
+			ord = (d > m) ? "dmy" : "mdy"
+			msg[k] = "WARNING: " what " has both MM-DD (" m ") and DD-MM (" d ") dates in the sample. Using " label[ord] \
+			         " for dates that could be either. Dates that can only be read one way are still read that way."
+		} else if (m > 0 || d > 0) {
+			ord = (d > 0) ? "dmy" : "mdy"
+			msg[k] = what ": " label[ord] " (" (m + d) " sampled dates can only be read that way)"
+		} else if (!short[c]) {
+			ord = DEFAULT_ORDER
+			msg[k] = what ": no dates in the sample need a month/day order (year-first, compact or month names)"
+		} else {
+			ord = DEFAULT_ORDER
+			msg[k] = what ": month/day order can't be told from the sample. Assuming " label[ord] \
+			         " (use -d us or -d uk to set it)"
+		}
+
+		if (unreadable[c])
+			msg[k] = msg[k] "\n    " unreadable[c] " of " sampled[c] " sampled values aren't dates and will be blanked, e.g. \"" example[c] "\""
+		orders = orders (orders == "" ? "" : " ") c ":" ord
+	}
+
+	print orders
+	if (named) print "Dates containing words detected"
+	for (k = 1; k <= ncols; k++) print msg[k]
+}
+END_OF_PROGRAM
+
+program fix_records.awk <<'END_OF_PROGRAM'
+# fix_records.awk -- clean one chunk of tab-delimited records (no header line).
+#
+#   LC_ALL=C awk -v NUMFIELDS=12 -v DATECOLS="3 7" -v ORDERS="3:mdy 7:dmy" -v PIVOT=36 \
+#       -v OUT=chunk.out -v BAD=chunk.bad -v STATS=chunk.stats \
+#       -f dates.awk -f fix_records.awk chunk
+#
+# Run it with LC_ALL=C. The character fixes are written as UTF-8 byte sequences so they
+# work the same in gawk and mawk and don't depend on the machine's locale.
+#
+# For each line:
+#   1. fix_line()     character fixes on the whole line (quotes, spaces, control characters)
+#   2. field count    a record with the wrong number of fields goes to BAD
+#                     (one extra empty field at the end, from a trailing delimiter, is dropped)
+#   3. clean_field()  trim, strip one quote at each end, empty out null / N/A
+#   4. fix_date()     convert the date columns to YYYY-MM-DD. A non-empty value that can't
+#                     be read as a date is blanked, and counted.
+#
+# Totals go to STATS as "name<TAB>count" lines; the main script adds up all the chunks.
+
+BEGIN {
+	FS = OFS = "\t"
+
+	# characters to replace, as UTF-8 bytes (octal)
+	SINGLE_QUOTES = "\302\264|\342\200\230|\342\200\231"   # acute accent, left and right single quotes
+	DOUBLE_QUOTES = "\342\200\234|\342\200\235"            # left and right double quotes
+	ODD_SPACES    = "\302\240|\357\273\277"                # no-break space, byte-order mark
+	CONTROLS      = "\033|\007|\001|\r"                    # escape, bell, start of heading, stray CR
+	SUBFIELD_MARK = "\342\200\241|\302\207"                # double dagger used for MARC subfields
+
+	ndates = split(DATECOLS, datecol, " ")
+	n = split(ORDERS, pairs, " ")
+	for (i = 1; i <= n; i++) { split(pairs[i], kv, ":"); order[kv[1]] = kv[2] }
+	if (DEFAULT_ORDER == "") DEFAULT_ORDER = "mdy"
+}
+
+$0 ~ /^[ \r]*$/ { stat["blank_lines"]++; next }
+
+{
+	fix_line()
+
+	if (NF == NUMFIELDS + 1 && $NF ~ /^ *$/) sub(/\t *$/, "")
+	if (NF != NUMFIELDS) {
+		print > BAD
+		stat["bad"]++
+		next
+	}
+
+	for (i = 1; i <= NF; i++) clean_field(i)
+	for (k = 1; k <= ndates; k++) fix_date(datecol[k])
+
+	print > OUT
+	stat["good"]++
+}
+
+END {
+	for (s in stat) print s "\t" stat[s] > STATS
+	close(STATS)
+}
+
+function fix_line() {
+	if (index($0, ";")) gsub(/['"];['"]/, ";")
+	if ($0 ~ /[\001-\010\013-\037]/) gsub(CONTROLS, " ")
+	if ($0 !~ /[\200-\377]/) return          # plain ASCII: nothing else to fix
+	gsub(SINGLE_QUOTES, "'")
+	gsub(DOUBLE_QUOTES, "\"")
+	gsub(ODD_SPACES, " ")
+	if ($0 ~ SUBFIELD_MARK) mark_subfields()
+}
+
+# "‡a Title ‡b subtitle" -> "\037aTitle \037bsubtitle"  (subfield mark + code, spaces after it removed)
+function mark_subfields(    s, out, m) {
+	s = $0; out = ""
+	while (match(s, "(" SUBFIELD_MARK ")[A-Za-z0-9] *")) {
+		m = substr(s, RSTART, RLENGTH)
+		sub(/ +$/, "", m)
+		out = out substr(s, 1, RSTART - 1) "\037" substr(m, length(m), 1)
+		s = substr(s, RSTART + RLENGTH)
+	}
+	$0 = out s
+}
+
+function clean_field(i,    v) {
+	v = $i
+	if (v == "") return
+	if (v ~ /^[ "']|[ "']$/) {                 # spaces or a quote at either end
+		if (v ~ /^ | $/) stat["lead_trail"]++
+		gsub(/^ +| +$/, "", v)
+		sub(/^['"]/, "", v)
+		sub(/['"]$/, "", v)
+		gsub(/^ +| +$/, "", v)
+	}
+
+	if (length(v) <= 6 && tolower(v) ~ /^\(?(null|n\/a)\)?$|^\(\)$/) v = ""
+
+	# 1.23457E+12 -- a barcode or ID that went through Excel
+	if (index(v, "+") && v ~ /^[0-9](\.[0-9]+)?[Ee]\+[0-9]+$/) stat["excel_sci"]++
+
+	if (v != $i) $i = v
+}
+
+function fix_date(c,    v, shape, used, fixed) {
+	v = $c
+	if (v == "") return
+	shape = date_shape(v, D)
+	if (shape == "short") {
+		used = resolve_short(D, (c in order) ? order[c] : DEFAULT_ORDER)
+		if ((c in order) && used != order[c]) stat["date_flipped\t" c]++
+	}
+	fixed = (shape == "") ? "" : format_date(D)
+	if (fixed == "") stat["date_blanked\t" c]++
+	else if (date_out_of_range(D)) stat["date_out_of_range\t" c]++
+	$c = fixed
+}
+END_OF_PROGRAM
+
+program report.awk <<'END_OF_PROGRAM'
+# report.awk -- turn the totals from fix_records.awk into log messages.
+#
+#   awk -f report.awk header.tsv stats
+#
+# stats lines are  name<TAB>count  or, for per-field totals,  name<TAB>field<TAB>count
+
+BEGIN { FS = "\t" }
+
+FNR == NR { for (i = 1; i <= NF; i++) colname[i] = $i; next }
+
+NF == 2 { total[$1] = $2 }
+NF == 3 { per_field[$1, $2] = $3; fields[$2] = 1 }
+
+END {
+	if (total["blank_lines"])
+		print total["blank_lines"] " blank lines were skipped"
+	if (total["lead_trail"])
+		print "Leading/trailing spaces detected (" total["lead_trail"] " values) and removed"
+	if (total["excel_sci"]) {
+		print "WARNING: POSSIBLE EXCEL CORRUPTION -- " total["excel_sci"] " values look like 1.23457E+12 (numbers converted to scientific notation). INSPECT FILE"
+		if (total["excel_sci"] > 50) print "WARNING: EXCEL CORRUPTION OF BARCODES"
+	}
+
+	for (c in fields) {
+		what = colname[c] " (field " c ")"
+		if (per_field["date_blanked", c])
+			print "Blank dates: " per_field["date_blanked", c] " non-empty values in " what " could not be read as dates and were blanked. Examining date fields for anomalies recommended"
+		if (per_field["date_out_of_range", c])
+			print "WARNING: " per_field["date_out_of_range", c] " dates in " what " have a month over 12 or a day over 31 -- INSPECT FIELD"
+		if (per_field["date_flipped", c])
+			print per_field["date_flipped", c] " dates in " what " could only be read in the other month/day order and were converted that way"
+	}
+}
+END_OF_PROGRAM
+
+main "$@"

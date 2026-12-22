@@ -1,4 +1,12 @@
-#!/bin/bash
+#!/usr/bin/env bash
+
+# Needs bash 4+. macOS ships bash 3.2; install a newer one (brew install bash).
+# Kept to bash 3.2 syntax up to this check so the message is always shown.
+if [ -z "${BASH_VERSINFO}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+	echo "Error: marcfix needs bash 4 or newer (this is bash ${BASH_VERSION:-unknown})." >&2
+	echo "On macOS: brew install bash, then run it with that bash (e.g. /opt/homebrew/bin/bash marcfix ...)" >&2
+	exit 1
+fi
 #
 # marcfix - detect and repair MARC integrity errors so records load into FOLIO
 #
@@ -16,7 +24,7 @@
 #   -f tag      tag to map from (3 characters, e.g. LKR)
 #   -t tag      tag to map to   (3 characters, e.g. 998)
 #               -f/-t may be repeated; they are paired in the order given
-#               (-f LKR -t 998 -f CAT -t 999)
+#               (-f LKR -t 997 -f CAT -t 998)
 #
 # Output, per input file (fileroot = file name without extension):
 #   <fileroot>_bib_fixed.mrc, <fileroot>_holdings_fixed.mrc,
@@ -30,7 +38,9 @@
 #   ${logpath}/marcfix_<fileroot>.error identifier<TAB>problem, one line per
 #                                       correction or rejection
 #
-# Requires GNU awk (run with -b so lengths are counted in bytes).
+# Requires bash 4+ and GNU awk (gawk, run with -b so lengths are counted in
+# bytes) or mawk. Parallel jobs need GNU split (on macOS: gsplit, from
+# brew install coreutils). macOS: brew install bash gawk coreutils
 
 # Fields that must contain a non-empty $a. A field on this list without one
 # is removed (245 first has a $a supplied when possible).
@@ -117,15 +127,33 @@ if [[ -d "${infile}" ]]; then processType="directory"; fi
 mkdir -p "${logpath}" || exit 1
 logpath="$(cd "${logpath}" && pwd)"
 
-# split -t (record separator) is needed to cut files on record boundaries
-split --help 2>&1 | grep -q -- '--separator' || jobs=1
+# GNU split -t (record separator) cuts files on record boundaries for parallel jobs
+SPLIT=""
+for t in split gsplit; do
+	if command -v "${t}" > /dev/null 2>&1 && "${t}" --help 2>&1 | grep -q -- '--separator'; then
+		SPLIT="${t}"
+		break
+	fi
+done
+if [[ -z ${SPLIT} ]] && (( jobs > 1 )); then
+	[[ ${nomsg} == "no" ]] && echo "Note: GNU split not found, so files are processed in a single job (on macOS: brew install coreutils)" >&2
+	jobs=1
+fi
 
+# Only gawk (in byte mode) and mawk handle MARC data correctly: other awks,
+# including the BSD awk on macOS, mishandle null bytes and byte-level matching
 if command -v gawk > /dev/null 2>&1; then
 	AWK=(gawk -b)
+elif command -v mawk > /dev/null 2>&1; then
+	AWK=(mawk)
 elif awk --version 2>&1 | grep -q "GNU Awk"; then
 	AWK=(awk -b)
+elif awk -W version 2>&1 | grep -q "^mawk"; then
+	AWK=(awk)
 else
-	AWK=(awk)    # byte-oriented awks (mawk) in the C locale also work
+	echo "Error: marcfix needs GNU awk (gawk) or mawk; the installed awk is not supported." >&2
+	echo "Install gawk (macOS: brew install gawk; Linux: install the gawk package)." >&2
+	exit 1
 fi
 
 awkfile=$(mktemp "${TMPDIR:-/tmp}/marcfix_awk.XXXXXX") || exit 1
@@ -760,7 +788,7 @@ process_file() {
 	fi
 
 	workdir=$(mktemp -d "${TMPDIR:-.}/marcfix_work.XXXXXX") || return 1
-	split -n "l/${n}" -t $'\035' -d -a 3 "${marcfile}" "${workdir}/chunk_" || { rm -rf "${workdir}"; workdir=""; return 1; }
+	"${SPLIT}" -n "l/${n}" -t $'\035' -d -a 3 "${marcfile}" "${workdir}/chunk_" || { rm -rf "${workdir}"; workdir=""; return 1; }
 
 	# record numbers continue across chunks, for "(no 001 - record N)" messages
 	offset=0

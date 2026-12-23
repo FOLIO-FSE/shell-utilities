@@ -520,7 +520,7 @@ build_holdings_map() {
 				addfield formerIds[1]
 				bibfield="${field}"
 				;;
-			id | itemid | itempid | physicalitemid | recordcheckin | recorditem | recordnumitem | z30reckey)
+			id | itemid | itempid | physicalitemid | recordcheckin | recordnumberholdings | recorditem | recordnumitem | z30reckey)
 				addfield legacyIdentifier
 				addfield formerIds[0]
 				itemfield="${field}"
@@ -529,7 +529,7 @@ build_holdings_map() {
 				addfield callNumber 
 				callfield="${field}"
 				;;
-			holdid | holdingsid | mfhdid | z30holdocunumber )
+			holdid | holdingsid | mfhdid | z30holdocunumber | recordnumberholdings)
 				addfield holdingsRecordId 
 				holdidfield="${field}"
 			;;

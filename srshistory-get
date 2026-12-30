@@ -1,0 +1,118 @@
+#!/usr/bin/bash
+# show the SRS record(s) for a MARC bib, plus its audit history.
+# Usage: srshistory-get <instance-uuid | matchedId | srs-record-uuid>
+#
+# Notes:
+#  - /source-storage/records ignores instanceId (it returns the whole tenant),
+#    so instance lookups go through the routes in try_instance below.
+#  - The argument is tried as an instance UUID first; if that finds nothing it is
+#    tried as an SRS id / matchedId. Either way we end up with the record's
+#    matchedId, instance id and generation.
+
+auth 2>/dev/null || authn 2>/dev/null
+tenant=$(cat tenant)
+okapi_url=$(cat okapi.url)
+okapi_token=$(cat okapi.token)
+
+uuid=${1//[^0-9a-f\-]}
+[ -n "$uuid" ] || { echo "usage: ${0##*/} <instance-uuid|matchedId|srs-uuid>" >&2; exit 1; }
+
+get() {
+  curl -s -X GET -H "Accept: application/json" \
+    -H "X-Okapi-Tenant: ${tenant}" -H "x-okapi-token: ${okapi_token}" \
+    "${okapi_url}$1"
+}
+
+is_record() { jq -e '.id and .matchedId' <<<"$1" >/dev/null 2>&1; }
+
+rec=""; found_by=""
+
+# --- 1a. Treat the argument as an instance UUID ------------------------------
+try_instance() {
+  local r rid
+  r=$(get "/source-storage/records/${uuid}/formatted?idType=INSTANCE")
+  if is_record "$r"; then rec=$r; found_by="records/{id}/formatted?idType=INSTANCE"; return 0; fi
+
+  r=$(get "/source-storage/source-records/${uuid}?idType=INSTANCE")
+  rid=$(jq -r '.recordId // empty' <<<"$r" 2>/dev/null)
+  if [ -n "$rid" ]; then
+    r=$(get "/source-storage/records/${rid}")
+    if is_record "$r"; then rec=$r; found_by="source-records/{id}?idType=INSTANCE"; return 0; fi
+  fi
+
+  r=$(get "/source-storage/source-records?instanceId=${uuid}&recordType=MARC_BIB&limit=100")
+  rid=$(jq -r --arg i "$uuid" \
+    '(.sourceRecords // [])[] | select(.externalIdsHolder.instanceId == $i) | .recordId' \
+    <<<"$r" 2>/dev/null | head -1)
+  if [ -n "$rid" ]; then
+    r=$(get "/source-storage/records/${rid}")
+    if is_record "$r"; then rec=$r; found_by="source-records?instanceId="; return 0; fi
+  fi
+  return 1
+}
+
+# --- 1b. Treat the argument as an SRS id or matchedId ------------------------
+try_record() {
+  local r
+  r=$(get "/source-storage/records/${uuid}")
+  if is_record "$r"; then rec=$r; found_by="records/{id}"; return 0; fi
+  return 1
+}
+
+try_instance || try_record
+if [ -z "$rec" ]; then
+  echo "No SRS record found for $uuid as an instance id, SRS id or matchedId." >&2
+  exit 2
+fi
+
+matched=$(jq -r '.matchedId' <<<"$rec")
+instance=$(jq -r '.externalIdsHolder.instanceId // empty' <<<"$rec")
+echo "Found via $found_by: matchedId=$matched instance=${instance:-unknown}" >&2
+
+# --- 2. Collect every SRS version we can reach -------------------------------
+recs=("$(jq -c . <<<"$rec")")
+
+# The first generation has id == matchedId; fetch it too if it's a different row.
+if [ "$matched" != "$(jq -r '.id' <<<"$rec")" ]; then
+  r=$(get "/source-storage/records/${matched}")
+  is_record "$r" && recs+=("$(jq -c . <<<"$r")")
+fi
+
+# Any other SRS rows attached to the same instance.
+if [ -n "$instance" ]; then
+  sr=$(get "/source-storage/source-records?instanceId=${instance}&recordType=MARC_BIB&limit=100")
+  for id in $(jq -r --arg i "$instance" \
+      '(.sourceRecords // [])[] | select(.externalIdsHolder.instanceId == $i) | .recordId' \
+      <<<"$sr" 2>/dev/null); do
+    r=$(get "/source-storage/records/${id}")
+    is_record "$r" && recs+=("$(jq -c . <<<"$r")")
+  done
+fi
+
+all=$(printf '%s\n' "${recs[@]}" | jq -s 'unique_by(.id) | sort_by(.generation)')
+
+echo "== SRS records for matchedId $matched =="
+jq -r '(["GEN","STATE","ID","MATCHEDID","UPDATED"] | @tsv),
+       (.[] | [.generation, .state, .id, .matchedId, (.metadata.updatedDate // "")] | @tsv)' \
+   <<<"$all" | column -t -s $'\t'
+
+# --- 3. Audit history --------------------------------------------------------
+# The API docs don't say whether entityId is the SRS id, the matchedId or the
+# instance id, so try every candidate and show whichever return events.
+echo
+echo "== Audit events (/audit-data/marc/bib/{entityId}) =="
+candidates=$( { jq -r '.[] | .id, .matchedId' <<<"$all"; [ -n "$instance" ] && echo "$instance"; } | sort -u)
+for id in $candidates; do
+  kind=""
+  [ "$id" = "$instance" ] && kind="instance"
+  jq -e --arg i "$id" 'any(.[]; .id == $i)' <<<"$all" >/dev/null && kind="${kind:+$kind,}srs-id"
+  jq -e --arg i "$id" 'any(.[]; .matchedId == $i)' <<<"$all" >/dev/null && kind="${kind:+$kind,}matchedId"
+  audit=$(get "/audit-data/marc/bib/${id}")
+  n=$(jq -r '.marcAuditItems | length' <<<"$audit" 2>/dev/null)
+  echo "-- $id ($kind): ${n:-error} events"
+  if [ "${n:-0}" -gt 0 ] 2>/dev/null; then
+    jq -r '.marcAuditItems | sort_by(.eventTs)[] | [.eventDate, .action, .userId, .origin] | @tsv' \
+      <<<"$audit" | column -t -s $'\t' | sed 's/^/   /'
+  fi
+done
+

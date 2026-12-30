@@ -1,0 +1,713 @@
+#!/usr/bin/env bash
+#
+# upload_filefix — validate, clean and route one file uploaded for a FOLIO
+# migration.
+#
+# The upload handler runs this once per file, with these variables set:
+#   FOLIO_UPLOAD_SOURCE_PATH     the uploaded file (its name is the S3 key UUID)
+#   FOLIO_UPLOAD_TARGET_PATH     the working copy the handler placed for us
+#   FOLIO_UPLOAD_FILE_TYPE_NAME  e.g. "Sierra MARC bibs", "Koha delimited users"
+#   FOLIO_UPLOAD_FILE_TYPE_ID, FOLIO_UPLOAD_ITERATION_ID,
+#   FOLIO_UPLOAD_HANDLER_PATH    (only written to the log)
+#
+# What happens, in order:
+#   1. Skip the file if its UUID is already in the log.
+#   2. Work out what the file should be (ILS, record type, format) from the
+#      file type name, and what it actually is (file(1)).
+#   3. Validate: right format, header row present, no Excel-mangled barcodes.
+#   4. Fix it: marcfix for MARC, filefix for delimited. With -d, rename the
+#      output to the standard migration names.
+#   5. MARC only: pull item data out of the records into a TSV.
+#   6. Write any validation error back to the upload's metadata.json in S3.
+#   7. Hand off to an optional post-processing hook (see POST_PROCESS_HOOK).
+#   8. Fix file ownership.
+#
+# All paths, names and detection rules are in the CONFIGURATION block below.
+
+set -o pipefail
+
+usage() {
+    cat >&2 <<EOF
+Usage: $(basename "$0") [-d] [-s] [-i FIELD] [-l LMS] [-f NAME]
+  -d        rename outputs to the standard default file names
+  -s        do not extract items from MARC bib records
+  -i FIELD  MARC field holding the record ID (default from config)
+  -l LMS    add "_LMS" to default file names
+  -f NAME   accepted for compatibility; currently unused
+EOF
+}
+
+############################################################################
+# CONFIGURATION — edit these settings, not the code further down.
+#
+# Rule tables ("glob=result") are checked top to bottom and the FIRST match
+# wins, so put more specific patterns above more general ones.
+#
+# To change settings on one machine without editing this file, set
+# UPLOAD_FILEFIX_CONF to a file of overrides; it is read after this block.
+# If an override changes a base path (e.g. MIGRATION_ROOT), also redefine
+# the settings built from it, since those were already filled in above.
+############################################################################
+
+# --- Paths
+MIGRATION_ROOT="/working/migration"
+ITERATIONS_ROOT="${MIGRATION_ROOT}/iterations"
+CURRENT_ITERATION="${ITERATIONS_ROOT}/current"
+SOURCE_DATA_DIR="${CURRENT_ITERATION}/source_data"
+RESULTS_DIR="${CURRENT_ITERATION}/results"
+DATA_PREP_DIR="${MIGRATION_ROOT}/data_preparation"
+LOGFILE="${DATA_PREP_DIR}/upload_processing.log"
+
+# --- Tools
+TOOLS_DIR="/working/shell-utilities"
+EXTRA_PATH=("${TOOLS_DIR}" "/usr/local/bin/cmarcedit_linux_net8")
+MARCFIX="${TOOLS_DIR}/marcfix"
+FILEFIX="${TOOLS_DIR}/filefix"
+ITEM_EXTRACT="marc-itemextract"     # found via EXTRA_PATH
+LOAN_FIX="loanfile-fix"             # found via EXTRA_PATH
+
+# --- Behaviour
+DEFAULT_MARC_IDENTIFIER="001"   # record ID field passed to marcfix (-i overrides)
+
+# yes = keep processing a file even after it fails validation (the original
+#       behaviour; the error is still written to metadata.json)
+# no  = record the error and stop
+PROCESS_ON_VALIDATION_ERROR="yes"
+
+# After each run, give this user ownership and write access to every file
+# under OWNER_FIX_SCOPE. Leave OWNER_USER empty to skip this step.
+OWNER_USER="kbanerjee"
+OWNER_FIX_SCOPE="${MIGRATION_ROOT}"
+
+# --- Validation thresholds
+# Excel turns long barcodes into scientific notation (1.23E+13). If more than
+# EXCEL_SCI_THRESHOLD cells in the first EXCEL_SCAN_LINES lines look like
+# that, the upload is rejected.
+EXCEL_SCAN_LINES=1000
+EXCEL_SCI_THRESHOLD=50
+
+# A file(1) result of plain "data" is treated as MARC if a MARC record
+# terminator (0x1D) shows up in the first MARC_SCAN_BYTES bytes.
+MARC_SCAN_BYTES=100000
+
+# Characters treated as field separators when checking the header row.
+HEADER_DELIMITERS='|^,;'
+
+# --- S3 metadata location
+# Given the local upload directory, print the S3 URI of its metadata.json.
+# This keeps the original rule: drop everything up to and including the
+# first "-" in the directory path, then add "-s3".
+#   e.g. /mnt/folio-acme  ->  s3://acme-s3/metadata.json
+s3_metadata_uri() {
+    local dir=$1
+    printf 's3://%s-s3/metadata.json\n' "${dir#*-}"
+}
+
+# --- Detection rules (matched against the lower-cased upload file type name,
+# e.g. "sierra marc bibs")
+
+# Source ILS: the file type name must START with one of these.
+ILS_PREFIXES=(absysnet aleph destiny eos hylib janium koha lc2 opals
+              sierra sirsi softlink tlc tinycat virtua wms)
+
+# Format the uploader promised.
+EXPECTED_FORMAT_RULES=(
+    "*marc*=marc"
+    "*delimited*=delimited"
+)
+
+# Kind of records in the file. Order matters: "checkin" must come before
+# "holding", and "bib" before "item" (so "bibs with items" stays bibs).
+RECORD_TYPE_RULES=(
+    "*authorit*=authorities"
+    "*bib*=instances"
+    "*checkin*=checkin"
+    "*holding*=holdings"
+    "*fine*=fines"
+    "*item*=items"
+    "*loan*=loans"
+    "*course*=courses"
+    "*organization*=organizations"
+    "*order*=orders"
+    "*user*=users"
+)
+
+# --- Item extraction from MARC
+# ILSs whose bib records do NOT carry item data.
+NO_BIB_ITEMS_ILS=(wms)
+# ILSs whose item data is in the MARC holdings records instead.
+HOLDINGS_ITEMS_ILS=(wms)
+# source_data subfolders the extracted item files go to.
+BIB_ITEMS_DEST="items"
+HOLDINGS_ITEMS_DEST="items"
+
+# --- Output names used with -d (defaults)
+# Placeholders:
+#   {SUPP} -> "suppressed" or "unsuppressed" (from the uploaded file's name)
+#   {LMS}  -> "_<value of -l>", or nothing if -l was not given
+
+# marcfix writes <name>_<kind>_fixed.mrc; each kind is renamed and copied here.
+declare -A MARC_DEFAULT_NAMES=(
+    [bib]="bibs_{SUPP}_bib{LMS}_fixed.mrc"
+    [holdings]="holdings_{SUPP}_holdings{LMS}_fixed.mrc"
+    [authority]="authorities_authority{LMS}_fixed.mrc"
+)
+declare -A MARC_DEST=(
+    [bib]="${SOURCE_DATA_DIR}/instances"
+    [holdings]="${SOURCE_DATA_DIR}/holdings"
+    [authority]="${RESULTS_DIR}"
+)
+
+# Delimited files: picked by the folder in the upload's target path
+# (…/items/…, …/holdings/… and so on).
+declare -A TSV_DEFAULT_NAMES=(
+    [items]="items_{SUPP}{LMS}_fixed.tsv"
+    [holdings]="holdings_{SUPP}{LMS}_fixed.tsv"
+    [fines]="feefines{LMS}_fixed.tsv"
+    [loans]="open_loans{LMS}.tsv"
+    [orders]="composite_orders{LMS}.tsv"
+    [organizations]="organizations{LMS}_fixed.tsv"
+    [users]="users{LMS}_fixed.tsv"
+)
+# Unsuppressed check-in files uploaded to holdings/ use this name instead.
+TSV_CHECKIN_NAME="checkins{LMS}_fixed.tsv"
+
+# When a fixed file is mirrored into the current iteration, rename these
+# path segments (iteration folder name -> current iteration folder name).
+CURRENT_PATH_REWRITES=(
+    "/inventory/=/instances/"
+    "/circulation/=/loans/"
+)
+
+# --- Post-processing hook
+# Optional script to run after a file has been processed. Leave empty to skip.
+#   A file:   that script runs for every upload.
+#   A folder: the first executable found, in this order, runs:
+#               <ils>_<record type>   e.g. sierra_holdings
+#               <record type>         e.g. holdings, users, instances
+#               <process>             marc or tsv
+#               default
+# The hook is called with the output files as arguments, and with these
+# variables set (plus the FOLIO_UPLOAD_* ones the handler provided):
+#   UFF_STATUS       ok | validation_error
+#   UFF_ERRORS       validation errors, separated by "; "
+#   UFF_PROCESS      marc | tsv
+#   UFF_RECORD_TYPE  instances, holdings, users, … (see RECORD_TYPE_RULES)
+#   UFF_ILS          sierra, koha, … (empty if not detected)
+#   UFF_FORMAT       detected format, e.g. marc_bib, delimited
+#   UFF_DEFAULTS     yes | no (whether -d was given)
+#   UFF_LMS          value of -l, without the leading "_"
+#   UFF_WORKDIR      folder the upload was processed in
+#   UFF_LOGFILE      the log file
+# Its output goes to the log. A failing hook is logged but does not fail
+# the upload.
+POST_PROCESS_HOOK=""
+POST_PROCESS_ON_ERROR="no"   # yes = also run when validation failed
+POST_PROCESS_TIMEOUT=600     # seconds; 0 = no limit
+
+# --- Optional local overrides
+if [[ -n ${UPLOAD_FILEFIX_CONF:-} ]]; then
+    if [[ -r $UPLOAD_FILEFIX_CONF ]]; then
+        # shellcheck source=/dev/null
+        source "$UPLOAD_FILEFIX_CONF"
+    else
+        echo "Override file not readable: $UPLOAD_FILEFIX_CONF" >&2
+        exit 2
+    fi
+fi
+
+############################################################################
+# END OF CONFIGURATION
+############################################################################
+
+PATH="$(IFS=:; echo "${EXTRA_PATH[*]}"):${PATH}"
+export PATH
+
+SCRIPT=$(basename "${FOLIO_UPLOAD_HANDLER_PATH:-${FOLIO_UPLOAD_COMMAND:-$0}}")
+
+############################################################################
+# Options
+############################################################################
+usedefaults="no"
+suppress_items="no"
+marc_identifier="$DEFAULT_MARC_IDENTIFIER"
+lms=""
+
+while getopts ":df:i:l:sh" opt; do
+    case $opt in
+        d) usedefaults="yes" ;;
+        f) : ;;   # was stored as defaultfilename but never used
+        i) marc_identifier=$OPTARG ;;
+        l) lms="_${OPTARG}" ;;
+        s) suppress_items="yes" ;;
+        h) usage; exit 0 ;;
+        :) echo "Error: -$OPTARG needs a value" >&2; usage; exit 1 ;;
+        *) echo "Error: invalid option -$OPTARG" >&2; usage; exit 1 ;;
+    esac
+done
+
+for var in FOLIO_UPLOAD_SOURCE_PATH FOLIO_UPLOAD_TARGET_PATH FOLIO_UPLOAD_FILE_TYPE_NAME; do
+    if [[ -z ${!var:-} ]]; then
+        echo "Error: $var is not set" >&2
+        exit 2
+    fi
+done
+
+############################################################################
+# Helpers
+############################################################################
+STAGE="init"   # shown in every log line: <script>-<stage>
+
+log() {
+    printf '%s-%s\t%s\t%s\n' "$SCRIPT" "$STAGE" "$(date -Is)" "$*" >> "$LOGFILE"
+}
+
+# first_match VALUE RULE...   RULE is "glob=result". Prints the result of the
+# first glob that matches VALUE; returns 1 if none do.
+first_match() {
+    local value=$1 rule
+    shift
+    for rule in "$@"; do
+        # shellcheck disable=SC2053   # unquoted on purpose: glob match
+        if [[ $value == ${rule%%=*} ]]; then
+            printf '%s\n' "${rule#*=}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# in_list NEEDLE ITEM...
+in_list() {
+    local needle=$1 item
+    shift
+    for item in "$@"; do
+        [[ $item == "$needle" ]] && return 0
+    done
+    return 1
+}
+
+# Drop a 3-character extension (file.mrc -> file). Names without one are left
+# alone, as before, because marcfix/filefix name their output the same way.
+strip_ext() { printf '%s\n' "${1%.???}"; }
+
+# A file counts as suppressed if its name says "suppressed" but not
+# "unsuppressed".
+is_suppressed() {
+    local name=${activefile_root,,}
+    [[ $name == *suppressed* && $name != *unsuppressed* ]]
+}
+
+# Fill {SUPP} and {LMS} in a name template from the config.
+render_name() {
+    local name=$1 supp="unsuppressed"
+    is_suppressed && supp="suppressed"
+    name=${name//\{SUPP\}/$supp}
+    name=${name//\{LMS\}/$lms}
+    printf '%s\n' "$name"
+}
+
+outputs=()   # every file this run produced, passed to the post-processing hook
+
+record_output() {   # PATH — store it as an absolute path, once
+    local path=$1
+    [[ $path == /* ]] || path="${PWD}/${path}"
+    in_list "$path" "${outputs[@]}" || outputs+=("$path")
+}
+
+move_to_source_data() {   # FILE SUBDIR
+    if mv -- "$1" "${SOURCE_DATA_DIR}/$2/"; then
+        log "$1 moved to $2 source_data"
+        record_output "${SOURCE_DATA_DIR}/$2/$(basename -- "$1")"
+    fi
+}
+
+# Map a directory in any iteration to the same place in the current one,
+# e.g. iterations/test1/source_data/inventory -> iterations/current/source_data/instances
+current_iteration_path() {
+    local path=${1#"$ITERATIONS_ROOT"/} rewrite
+    path="${CURRENT_ITERATION}/${path#*/}"
+    for rewrite in "${CURRENT_PATH_REWRITES[@]}"; do
+        path=${path/"${rewrite%%=*}"/"${rewrite#*=}"}
+    done
+    printf '%s\n' "$path"
+}
+
+copy_to_current() {
+    local dest
+    dest=$(current_iteration_path "$PWD")
+    if [[ $dest -ef $PWD ]]; then   # already working in the current iteration
+        record_output "$1"
+    elif cp -- "$1" "${dest}/"; then
+        record_output "${dest}/$(basename -- "$1")"
+    else
+        log "Copy of $1 to the current iteration skipped"
+        record_output "$1"
+    fi
+}
+
+############################################################################
+# Detection
+############################################################################
+
+# Prints marc_bib, marc_holdings, marc_authority, marc_undetermined, xml,
+# excel or delimited; anything else is file(1)'s description, lower-cased.
+detect_format() {
+    local file=$1 desc
+    desc=$(file -b -- "$file")
+    desc=${desc,,}
+    case $desc in
+        "marc21 bibliographic"*) echo marc_bib ;;
+        "marc21 holdings"*)      echo marc_holdings ;;
+        "marc21 authority"*)     echo marc_authority ;;
+        *xml*)                   echo xml ;;     # before *text*: XML is "text" too
+        "microsoft excel"*)      echo excel ;;
+        ascii*|*csv*|*text*)     echo delimited ;;
+        data)
+            if head -c "$MARC_SCAN_BYTES" -- "$file" | LC_ALL=C grep -q $'\x1d'; then
+                echo marc_undetermined
+            else
+                echo data
+            fi ;;
+        *) echo "$desc" ;;
+    esac
+}
+
+# True if the first row looks like field labels: every column non-empty,
+# contains a letter, and isn't a date or time.
+has_header_row() {
+    head -1 -- "$1" | tr "$HEADER_DELIMITERS" '\t' | awk -F'\t' '
+    function is_ts(s) {
+        if (s ~ /^[0-9][0-9][0-9][0-9][-\/][0-9][0-9]?[-\/][0-9][0-9]?/) return 1   # 2024-01-05
+        if (s ~ /[0-9]:[0-9][0-9]/) return 1                                         # 10:15
+        if (s ~ /(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* +[0-9]/) return 1
+        if (s ~ /[0-9] +(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/) return 1
+        return 0
+    }
+    NR == 1 {
+        for (i = 1; i <= NF; i++)
+            if ($i == "" || $i !~ /[[:alpha:]]/ || is_ts($i)) exit 1
+        exit 0
+    }'
+}
+
+# True if Excel appears to have turned barcodes into scientific notation.
+has_excel_barcodes() {
+    local hits
+    hits=$(head -n "$EXCEL_SCAN_LINES" -- "$1" \
+        | grep -cP '(^|\t)[0-9](\.[0-9]+)?E\+[0-9]+(\t|$)')
+    (( hits > EXCEL_SCI_THRESHOLD ))
+}
+
+############################################################################
+# Validation and error reporting
+############################################################################
+errors=()
+
+validate() {
+    STAGE="validate"
+    if [[ $expected_format == marc ]]; then
+        if [[ $detected_format == xml ]]; then
+            errors+=("Invalid file format. Binary MARC required.")
+        elif [[ $detected_format != marc_* ]]; then
+            errors+=("Invalid MARC file provided")
+        fi
+    fi
+
+    if [[ $expected_format == delimited && $detected_format != delimited ]]; then
+        errors+=("This does not appear to be a tab delimited file")
+    fi
+
+    if [[ $detected_format == delimited ]]; then
+        has_header_row "$FOLIO_UPLOAD_SOURCE_PATH" \
+            || errors+=("Field labels must be provided on the first row")
+        has_excel_barcodes "$activefile" \
+            && errors+=("Excel corruption of barcodes")
+    fi
+
+    local e
+    for e in "${errors[@]}"; do log "ERROR: $e"; done
+}
+
+# Write the errors into metadata.json for this file and upload it to S3.
+report_errors() {
+    (( ${#errors[@]} )) || return 0
+    STAGE="report"
+
+    local message local_meta tmp s3_uri
+    message=$(printf '%s; ' "${errors[@]}")
+    message=${message%; }
+    local_meta="${upload_dir}/metadata.json"
+    s3_uri=$(s3_metadata_uri "$upload_dir")
+    tmp=$(mktemp "${DATA_PREP_DIR}/metadata.XXXXXX.json")
+
+    # Only upload if jq succeeded, so a failure can't overwrite the S3 copy
+    # with an empty file.
+    if jq --arg KEY "$s3_file_uuid" --arg ERROR "$message" \
+          '(.fileTypes[].filesByIteration[]?.files[]? | select(.s3Key == $KEY)).error = $ERROR' \
+          "$local_meta" > "$tmp" && [[ -s $tmp ]]; then
+        if aws s3 cp "$tmp" "$s3_uri" > /dev/null; then
+            log "Error recorded in $s3_uri"
+        else
+            log "WARNING: upload of metadata.json to $s3_uri failed"
+        fi
+    else
+        log "WARNING: could not update $local_meta; error not recorded in S3"
+    fi
+    rm -f -- "$tmp"
+    touch "${DATA_PREP_DIR}/UPLOAD_ERROR--${activefile}"
+}
+
+############################################################################
+# Processing
+############################################################################
+declare -A marc_out=()   # kind (bib/holdings/authority) -> fixed MARC file
+
+fix_marc() {
+    STAGE="marc"
+    log "Starting marcfix"
+    "$MARCFIX" -i "$marc_identifier" -n -p "$DATA_PREP_DIR" "$activefile"
+    log "marcfix complete"
+
+    local kind src name
+    for kind in bib holdings authority; do
+        src="${activefile_root}_${kind}_fixed.mrc"
+        [[ -f $src ]] || continue
+
+        name=$src
+        if [[ $usedefaults == yes ]]; then
+            name=$(render_name "${MARC_DEFAULT_NAMES[$kind]}")
+            mv -- "$src" "$name"
+        fi
+        [[ ${MARC_DEST[$kind]} -ef $PWD ]] || cp -- "$name" "${MARC_DEST[$kind]}/"
+        marc_out[$kind]=$name
+        record_output "${MARC_DEST[$kind]}/${name}"
+        log "$kind output $name copied to ${MARC_DEST[$kind]}"
+    done
+}
+
+# Which TSV_DEFAULT_NAMES entry the target path belongs to (items, users, …).
+target_category() {
+    local key
+    for key in "${!TSV_DEFAULT_NAMES[@]}"; do
+        if [[ $FOLIO_UPLOAD_TARGET_PATH == */"$key"/* ]]; then
+            printf '%s\n' "$key"
+            return 0
+        fi
+    done
+    return 1
+}
+
+fix_tsv() {
+    STAGE="tsv"
+    local outfile="${activefile_root}_fixed.tsv" category template name
+
+    log "Starting filefix"
+    "$FILEFIX" -n -p "$DATA_PREP_DIR" "$activefile"
+
+    if [[ $usedefaults == yes ]] && category=$(target_category); then
+        template=${TSV_DEFAULT_NAMES[$category]}
+
+        if [[ $category == holdings && $record_type == checkin ]] && ! is_suppressed; then
+            template=$TSV_CHECKIN_NAME
+        fi
+
+        if [[ $category == loans && $record_type == loans ]]; then
+            # Loans get an extra conversion step that writes open_loans.tsv.
+            "$FILEFIX" -h loan -o "loans_fixed.tsv"
+            "$LOAN_FIX" loans_fixed.tsv
+            outfile="open_loans.tsv"
+        fi
+
+        name=$(render_name "$template")
+        [[ $outfile == "$name" ]] || mv -- "$outfile" "$name"
+        outfile=$name
+        log "Filename forced to $outfile"
+    fi
+
+    copy_to_current "$outfile"
+    log "filefix complete"
+}
+
+# Extract items from a fixed MARC file, clean them, and move them to
+# source_data/DEST_SUBDIR.
+extract_items() {   # MARC_FILE DEST_SUBDIR
+    local marc=$1 dest=$2 tsv fixed
+    "$ITEM_EXTRACT" "$marc" "$ils"
+
+    tsv="${marc%.mrc}.tsv"
+    if [[ ! -f $tsv ]]; then
+        log "No items extracted from $marc"
+        return 0
+    fi
+
+    log "Starting filefix for $tsv"
+    "$FILEFIX" -n "$tsv"
+    fixed="${tsv%.tsv}_fixed.tsv"
+    if [[ ! -f $fixed ]]; then
+        log "filefix produced no output for $tsv"
+        return 0
+    fi
+
+    if [[ $usedefaults == yes ]]; then
+        local name
+        name=$(render_name "${TSV_DEFAULT_NAMES[items]}")
+        mv -- "$fixed" "$name"
+        fixed=$name
+    fi
+    move_to_source_data "$fixed" "$dest"
+}
+
+process_marc_items() {
+    [[ -n $ils ]] || return 0
+    STAGE="items"
+
+    local bib=${marc_out[bib]:-} holdings=${marc_out[holdings]:-}
+
+    if [[ -n $bib && $suppress_items != yes ]] && ! in_list "$ils" "${NO_BIB_ITEMS_ILS[@]}"; then
+        extract_items "$bib" "$BIB_ITEMS_DEST"
+    fi
+
+    if [[ -n $holdings ]]; then
+        if in_list "$ils" "${HOLDINGS_ITEMS_ILS[@]}"; then
+            extract_items "$holdings" "$HOLDINGS_ITEMS_DEST"
+        fi
+        move_to_source_data "$holdings" holdings
+    fi
+}
+
+# Print the hook to run for this upload, if any.
+find_hook() {
+    local hook=$POST_PROCESS_HOOK name
+    [[ -n $hook ]] || return 1
+    if [[ -f $hook ]]; then
+        [[ -x $hook ]] && { printf '%s\n' "$hook"; return 0; }
+        log "WARNING: post-processing hook $hook is not executable"
+        return 1
+    fi
+    [[ -d $hook ]] || { log "WARNING: post-processing hook $hook not found"; return 1; }
+    for name in ${ils:+"${ils}_${record_type}"} "$record_type" "$processtype" default; do
+        if [[ -f "${hook}/${name}" && -x "${hook}/${name}" ]]; then
+            printf '%s\n' "${hook}/${name}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+run_post_process() {
+    [[ -n $processtype && $processed == yes ]] || return 0
+    if (( ${#errors[@]} )) && [[ $POST_PROCESS_ON_ERROR != yes ]]; then
+        return 0
+    fi
+    local hook rc status="ok" message
+    hook=$(find_hook) || return 0
+    STAGE="post"
+
+    (( ${#errors[@]} )) && status="validation_error"
+    message=$(printf '%s; ' "${errors[@]}")
+    message=${message%; }
+
+    local -a runner=()
+    if (( POST_PROCESS_TIMEOUT > 0 )) && command -v timeout > /dev/null; then
+        runner=(timeout "$POST_PROCESS_TIMEOUT")
+    fi
+
+    log "Running $hook with ${#outputs[@]} output file(s)"
+    UFF_STATUS=$status UFF_ERRORS=$message UFF_PROCESS=$processtype \
+    UFF_RECORD_TYPE=$record_type UFF_ILS=$ils UFF_FORMAT=$detected_format \
+    UFF_DEFAULTS=$usedefaults UFF_LMS=${lms#_} UFF_WORKDIR=$PWD UFF_LOGFILE=$LOGFILE \
+        "${runner[@]}" "$hook" "${outputs[@]}" >> "$LOGFILE" 2>&1
+    rc=$?
+
+    case $rc in
+        0)   log "$hook finished" ;;
+        124) log "WARNING: $hook stopped after ${POST_PROCESS_TIMEOUT}s" ;;
+        *)   log "WARNING: $hook exited with status $rc" ;;
+    esac
+}
+
+fix_ownership() {
+    [[ -n $OWNER_USER && -d $CURRENT_ITERATION ]] || return 0
+    find "$OWNER_FIX_SCOPE" -type f \( ! -user "$OWNER_USER" -o ! -perm -u+w \) \
+        -exec chown "${OWNER_USER}:${OWNER_USER}" {} + -exec chmod u+w {} +
+}
+
+############################################################################
+# Main
+############################################################################
+s3_file_uuid=${FOLIO_UPLOAD_SOURCE_PATH##*/}
+upload_dir=${FOLIO_UPLOAD_SOURCE_PATH%/*}
+
+# 1. Already processed? (The UUID is in the "Source:" line of an earlier run.)
+if grep -qsF -- "$s3_file_uuid" "$LOGFILE"; then
+    exit 0
+fi
+
+{
+    echo "######## ${SCRIPT} started $(date -Is) #########"
+    echo "Handler: ${FOLIO_UPLOAD_HANDLER_PATH:-}"
+    echo "Source: ${FOLIO_UPLOAD_SOURCE_PATH}"
+    echo "Target: ${FOLIO_UPLOAD_TARGET_PATH}"
+    echo "FiletypeId: ${FOLIO_UPLOAD_FILE_TYPE_ID:-}"
+    echo "FiletypeName: ${FOLIO_UPLOAD_FILE_TYPE_NAME}"
+    echo "IterationId: ${FOLIO_UPLOAD_ITERATION_ID:-}"
+    echo
+} >> "$LOGFILE"
+
+[[ $usedefaults == yes ]]    && log "Default output filenames will be used${lms:+ (with LMS $lms)}"
+[[ $suppress_items == yes ]] && log "No items will be extracted"
+
+activedirectory=$(dirname -- "$FOLIO_UPLOAD_TARGET_PATH")
+activefile=$(basename -- "$FOLIO_UPLOAD_TARGET_PATH")
+activefile_root=$(strip_ext "$activefile")
+
+if ! cd -- "$activedirectory"; then
+    log "FAIL -- cannot enter $activedirectory"
+    exit 1
+fi
+
+# 2. Classify
+STAGE="detect"
+type_name=${FOLIO_UPLOAD_FILE_TYPE_NAME,,}
+
+ils=""
+for prefix in "${ILS_PREFIXES[@]}"; do
+    if [[ $type_name == "$prefix"* ]]; then ils=$prefix; break; fi
+done
+expected_format=$(first_match "$type_name" "${EXPECTED_FORMAT_RULES[@]}")
+record_type=$(first_match "$type_name" "${RECORD_TYPE_RULES[@]}") || record_type="unknown"
+detected_format=$(detect_format "$FOLIO_UPLOAD_SOURCE_PATH")
+
+case $detected_format in
+    marc_*)          processtype="marc" ;;
+    excel|delimited) processtype="tsv" ;;
+    *)               processtype="" ;;
+esac
+
+log "ILS: ${ils:-not detected}"
+log "Record type: ${record_type}"
+log "Format: expected ${expected_format:-unspecified}, detected ${detected_format:-nothing}"
+
+# 3. Validate
+validate
+
+# 4–5. Process
+processed="no"
+if (( ${#errors[@]} )) && [[ $PROCESS_ON_VALIDATION_ERROR != yes ]]; then
+    log "Processing skipped because of validation errors"
+else
+    processed="yes"
+    case $processtype in
+        marc) fix_marc; process_marc_items ;;
+        tsv)  fix_tsv ;;
+        *)    STAGE="detect"; log "FAIL -- no processing for format '${detected_format}'" ;;
+    esac
+fi
+
+# 6–8. Report, hand off, tidy up (ownership last, so it covers hook output)
+report_errors
+run_post_process
+fix_ownership
+
+echo "######## ${SCRIPT} completed $(date -Is) #########" >> "$LOGFILE"

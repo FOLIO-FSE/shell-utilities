@@ -97,7 +97,7 @@ HEADER_DELIMITERS='|^,;'
 # Given the local upload directory, print the S3 URI of its metadata.json.
 # This keeps the original rule: drop everything up to and including the
 # first "-" in the directory path, then add "-s3".
-#   e.g. /mnt/folio-acme  ->  s3://acme-s3/metadata.json
+#   e.g. /mnt/s3-platform-shared-folio-fast-cicd-tenant  ->  s3://platform-shared-folio-fast-cicd-tenant-s3/metadata.json
 s3_metadata_uri() {
     local dir=$1
     printf 's3://%s-s3/metadata.json\n' "${dir#*-}"

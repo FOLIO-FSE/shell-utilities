@@ -16,14 +16,15 @@ BEGIN{FS=OFS="\t"; dups=0}
 	gsub(/;.*/, "", barcode)
 	if (barcode == ""){barcode = id}
 
-	if (detected[barcode] == "") {
-		detected[barcode] = 1
-		} else {
+	if (barcode in detected) {
 		print barcode >> "duplicate_barcodes"
-		barcode=barcode"-"detected[barcode]
-		detected[barcode]++
+		original = barcode
+		do {
+			barcode = original "-" detected[original]++
+		} while (barcode in detected)
 		dups++
-		} 
+	}
+	detected[barcode] = 1
 		
 	$4=barcode
 	$1=id

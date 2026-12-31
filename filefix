@@ -510,18 +510,18 @@ header_map item <<'END_OF_MAP'
 # Rules run top to bottom; each renames the first not-yet-renamed field it matches.
 # Put more specific rules above more general ones.
 
-id               ^(.*item.*id|record.*item|z30reckey)$
+id               ^(.*item.*id.*|record.*item.?)|z30reckey)$
 hold_id          ^(lhrcontrolnumber|mfhd.*id|z30hol.*)$
 bib_id           ^(.*bib.*id.*|mms.*id|record.*bib.*)$
 material_type    ^(.*mat.*type|.*mat.*format|zm.*type|mediaitm|z30material)$
 status           ^[^p]*tatus.?.?$
 itype            ^(itype.*|itemt.*|per.i.*type|per.*i.*type.?code)$
 loan_type        ^(loantype|itempolicy|policy)$
-checkin_note     ^(fulfillmentnote|imessage|imsg|message|messageitem|msg|checkinnote|notecheckin)$
+checkin_note     ^(fulfillmentnote|imessage|imsg|message|message.?item.?|msg|checkinnote|notecheckin)$
 libhas           ^(holdings|libhas.*|summaryhold.*)$
 staff_note       ^(int.*note|.*copynonp.*note|staffnote)$
 description      ^(descnote|note.?desc.*)$
-public_note      ^(gennote|item.?note|.*[^n]publicnote|note|note.?item|notegeneral|opacmsg|public.?note|z30noteopac)$
+public_note      ^(gennote|item.?note|.*[^n]publicnote|note|note.?item.?|notegeneral|opacmsg|public.?note|z30noteopac)$
 copy             ^(copy|copy.?n[uo].*|.*copyid)$
 volume           ^vol.*$
 chronology       ^chron.*$
@@ -531,7 +531,8 @@ freetext         ^.*freetext.*$
 pieces           ^.*pieces.*$
 temp_location    ^temp.*loc.*$
 location         ^(location|.*perm.*loc.*code|.*perm.*location|.*shel.*location)$
-call_number      ^(callcheckin|callitem|callnumitem|display.?call.?n.*|itemcallnumber|itemclassnumber|permanentcallnumber|shelfmark)$
+call_number      ^(callcheckin|call.*item.*|callnumitem|display.?call.?n.*|itemcallnumber|itemclassnumber|permanentcallnumber|shelfmark)$
+call_bib         ^(call.*bib.*)$
 year             ^.*year$
 barcode          ^[^p].*arcode$
 END_OF_MAP
